@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import atexit
 import csv
 from datetime import datetime
 from enum import IntEnum
 import os
 import select
+import signal
 import sys
 import termios
 import time
@@ -413,110 +415,153 @@ def main():
 
     # 2. 로봇 실시간 연결
     robot = Robot(model_name=MODEL_NAME, update_dt_ms=1)
-    print(f"🤖 [{MODEL_NAME.upper()}] 로봇 실시간 연결 시도 중 ({ROBOT_IP})...")
-    if (
-        not robot.open_connection(ROBOT_IP)
-        or not robot.connect_rt(ROBOT_IP)
-        or not robot.servo_on()
-    ):
-        print("❌ 로봇 연결 또는 서보 온 실패")
-        sys_state_pub.write(SystemState.ERROR)
-        return
 
-    if COLLISION_SENSITIVITY is not None:
-        if robot.change_collision_sensitivity(COLLISION_SENSITIVITY):
-            print(f"🛡️ [충돌 민감도 설정 완료] {COLLISION_SENSITIVITY:.1f}%")
-        else:
-            print(f"⚠️ [충돌 민감도 설정 실패] 요청값: {COLLISION_SENSITIVITY:.1f}%")
-    drain_alarms(robot)
+    # C++(HcrRobot) 생성자가 등록한 SIGINT/SIGTERM 핸들러를 Python 핸들러로 재등록하여
+    # Ctrl+C / kill(SIGTERM) / SIGHUP 강제종료 시에도 finally의 stop_flange_udp()가 반드시 실행되도록 보장
+    def _handle_termination_signal(signum, _frame):
+        sig_name = signal.Signals(signum).name
+        print(f"\n\n🛑 [{sig_name}] 종료 신호 감지 -> UDP/로봇 안전 정리 시작")
+        raise KeyboardInterrupt(sig_name)
 
-    # 3. Flange RTSS UDP 브릿지 연결
-    try:
-        if robot.conn_flange_udp(RTSS_TARGET_IP, RTSS_TARGET_PORT, RTSS_TARGET_HZ):
-            print(
-                f"🔗 [Flange UDP 브릿지 완료] {RTSS_TARGET_IP}:{RTSS_TARGET_PORT} ({RTSS_TARGET_HZ}Hz) 스트리밍 시작."
-            )
-        else:
-            print(
-                f"⚠️ [Flange UDP 브릿지 실패] {RTSS_TARGET_IP}:{RTSS_TARGET_PORT} 설정 실패."
-            )
-    except Exception as e:
-        print(f"⚠️ [Flange UDP 브릿지 예외]: {e}")
+    for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(_sig, _handle_termination_signal)
+        except Exception:
+            pass
 
-    set_conveyor_do(robot, False)
-    set_suction(robot, False)
-    if not move_to_home_sync(robot, sys_state_pub):
-        print("❌ 초기 홈 포인트 이동 실패 — 안전 종료합니다.")
-        if hasattr(robot, "stop_flange_udp"):
-            robot.stop_flange_udp()
-        robot.servo_off()
-        robot.disconnect_rt()
-        robot.close_connection()
-        return
-    drain_alarms(robot)
-
-    old_term_settings = termios.tcgetattr(sys.stdin)
-    tty.setcbreak(sys.stdin.fileno())
-
-    # 피킹 및 배치 제어 파라미터
-    pick_z = 0.05  # [m] 참외 표면 피킹 높이
-    lift_z = pick_z + LIFT_HEIGHT_M
-    z_reach_tol = 0.005  # [m] Z축 목표 도달 판정 허용 오차 (5mm)
-    suction_dwell_sec = 1.0  # [s] 석션 ON 후 실시간 추종하며 흡착 유지 시간 (1.0초)
-    drop_dwell_sec = 0.10  # [s] 석션 OFF 후 물체 안착 대기 시간
-
-    place_idx = 0  # 현재 배치할 목표 인덱스 (0 ~ 5 -> 1번 ~ 6번 목표)
-    num_place_targets = len(PLACE_DROP_LIST)
-
-    suction_on_time = None
-    drop_off_time = None
-    state_entry_tick = 0
-    recover_wait_start = 0.0
-    recover_lift_start = 0.0
-    recover_lift_timeout_sec = 5.0
-    recovery_count = 0
+    udp_connected = False
+    robot_connected = False
+    rt_connected = False
+    servo_enabled = False
+    old_term_settings = None
     in_recovery = False
     ended_with_error = False
-
-    state = State.IDLE
-    sys_state_pub.write_for_state(state)
-    current_time = 0.0
-
-    # C++ R_downward 회전 행렬
-    r_downward = np.array(
-        [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64
-    )
-
-    cam_home_z = float(robot.cmd_tmat[2, 3])
-    print(f" -> 홈 도달 완료. 카메라 Z 높이: {cam_home_z:.4f} m")
-
-    target_tmat = np.eye(4, dtype=np.float64)
-    target_tmat[:3, :3] = r_downward
-    target_tmat[2, 3] = cam_home_z
-
-    tracked_x = float(robot.cmd_tmat[0, 3])
-    tracked_y = float(robot.cmd_tmat[1, 3])
-    capture_ts = time.time()
-    last_seq_id = -1
-    has_detected_ever = False
-
-    total_ticks = 0
-    last_act_q = None
     data_log = []
     is_saved = False
+    cleanup_done = False
 
-    print("\n" + "=" * 80)
-    print("🎮 조작 안내:")
-    print(
-        f"  [SPACE] : 트래킹 시작 -> 흡착 -> 고정 어프로치 -> {num_place_targets}개 엔드포인트 순차 배치 -> 홈 복귀"
-    )
-    print("  [R]     : 배치 목표 번호를 1번(1/6)으로 초기화")
-    print("  [C]     : 비상 정지 -> 컨베이어/석션 정지 -> 홈 복귀 (CSV 자동 저장)")
-    print("  [S]     : 현재 데이터 즉시 CSV 저장")
-    print("  [Q]     : 종료 및 CSV 저장 (컨베이어/석션 자동 정지)")
-    print("=" * 80 + "\n")
+    def _cleanup_udp_only():
+        """예기치 못한 종료 시 최소한 RTSS UDP 스트리밍을 중단하는 atexit 안전망."""
+        nonlocal udp_connected
+        if udp_connected and hasattr(robot, "stop_flange_udp"):
+            try:
+                robot.stop_flange_udp()
+                udp_connected = False
+                print("🔗 [atexit] Flange UDP 스트리밍 중단 완료")
+            except Exception:
+                pass
+
+    atexit.register(_cleanup_udp_only)
 
     try:
+        print(f"🤖 [{MODEL_NAME.upper()}] 로봇 실시간 연결 시도 중 ({ROBOT_IP})...")
+        if not robot.open_connection(ROBOT_IP):
+            print("❌ 로봇 TCP/IP 연결 실패")
+            sys_state_pub.write(SystemState.ERROR)
+            ended_with_error = True
+            return
+        robot_connected = True
+
+        if not robot.connect_rt(ROBOT_IP):
+            print("❌ 로봇 RT 연결 실패")
+            sys_state_pub.write(SystemState.ERROR)
+            ended_with_error = True
+            return
+        rt_connected = True
+
+        if not robot.servo_on():
+            print("❌ 로봇 서보 온 실패")
+            sys_state_pub.write(SystemState.ERROR)
+            ended_with_error = True
+            return
+        servo_enabled = True
+
+        if COLLISION_SENSITIVITY is not None:
+            if robot.change_collision_sensitivity(COLLISION_SENSITIVITY):
+                print(f"🛡️ [충돌 민감도 설정 완료] {COLLISION_SENSITIVITY:.1f}%")
+            else:
+                print(f"⚠️ [충돌 민감도 설정 실패] 요청값: {COLLISION_SENSITIVITY:.1f}%")
+        drain_alarms(robot)
+
+        # 3. Flange RTSS UDP 브릿지 연결
+        try:
+            if robot.conn_flange_udp(RTSS_TARGET_IP, RTSS_TARGET_PORT, RTSS_TARGET_HZ):
+                udp_connected = True
+                print(
+                    f"🔗 [Flange UDP 브릿지 완료] {RTSS_TARGET_IP}:{RTSS_TARGET_PORT} ({RTSS_TARGET_HZ}Hz) 스트리밍 시작."
+                )
+            else:
+                print(
+                    f"⚠️ [Flange UDP 브릿지 실패] {RTSS_TARGET_IP}:{RTSS_TARGET_PORT} 설정 실패."
+                )
+        except Exception as e:
+            print(f"⚠️ [Flange UDP 브릿지 예외]: {e}")
+
+        set_conveyor_do(robot, False)
+        set_suction(robot, False)
+        if not move_to_home_sync(robot, sys_state_pub):
+            print("❌ 초기 홈 포인트 이동 실패 — 안전 종료합니다.")
+            ended_with_error = True
+            return
+        drain_alarms(robot)
+
+        old_term_settings = termios.tcgetattr(sys.stdin)
+        tty.setcbreak(sys.stdin.fileno())
+
+        # 피킹 및 배치 제어 파라미터
+        pick_z = 0.05  # [m] 참외 표면 피킹 높이
+        lift_z = pick_z + LIFT_HEIGHT_M
+        z_reach_tol = 0.005  # [m] Z축 목표 도달 판정 허용 오차 (5mm)
+        suction_dwell_sec = 1.0  # [s] 석션 ON 후 실시간 추종하며 흡착 유지 시간 (1.0초)
+        drop_dwell_sec = 0.10  # [s] 석션 OFF 후 물체 안착 대기 시간
+
+        place_idx = 0  # 현재 배치할 목표 인덱스 (0 ~ 5 -> 1번 ~ 6번 목표)
+        num_place_targets = len(PLACE_DROP_LIST)
+
+        suction_on_time = None
+        drop_off_time = None
+        state_entry_tick = 0
+        recover_wait_start = 0.0
+        recover_lift_start = 0.0
+        recover_lift_timeout_sec = 5.0
+        recovery_count = 0
+
+        state = State.IDLE
+        sys_state_pub.write_for_state(state)
+        current_time = 0.0
+
+        # C++ R_downward 회전 행렬
+        r_downward = np.array(
+            [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64
+        )
+
+        cam_home_z = float(robot.cmd_tmat[2, 3])
+        print(f" -> 홈 도달 완료. 카메라 Z 높이: {cam_home_z:.4f} m")
+
+        target_tmat = np.eye(4, dtype=np.float64)
+        target_tmat[:3, :3] = r_downward
+        target_tmat[2, 3] = cam_home_z
+
+        tracked_x = float(robot.cmd_tmat[0, 3])
+        tracked_y = float(robot.cmd_tmat[1, 3])
+        capture_ts = time.time()
+        last_seq_id = -1
+        has_detected_ever = False
+
+        total_ticks = 0
+        last_act_q = None
+
+        print("\n" + "=" * 80)
+        print("🎮 조작 안내:")
+        print(
+            f"  [SPACE] : 트래킹 시작 -> 흡착 -> 고정 어프로치 -> {num_place_targets}개 엔드포인트 순차 배치 -> 홈 복귀"
+        )
+        print("  [R]     : 배치 목표 번호를 1번(1/6)으로 초기화")
+        print("  [C]     : 비상 정지 -> 컨베이어/석션 정지 -> 홈 복귀 (CSV 자동 저장)")
+        print("  [S]     : 현재 데이터 즉시 CSV 저장")
+        print("  [Q]     : 종료 및 CSV 저장 (컨베이어/석션 자동 정지)")
+        print("=" * 80 + "\n")
+
         while True:
             if is_key_pressed():
                 key = sys.stdin.read(1)
@@ -967,54 +1012,62 @@ def main():
                     sys.stdout.flush()
 
     except KeyboardInterrupt:
-        print("\n\n🛑 [Ctrl+C] 비상 정지 감지")
+        print("\n\n🛑 [Ctrl+C / 종료 신호] 비상 정지 감지")
     finally:
-        try:
-            termios.tcsetattr(sys.stdin, termios.TCSAFLUSH, old_term_settings)
-        except Exception:
-            pass
+        if old_term_settings is not None:
+            try:
+                termios.tcsetattr(sys.stdin, termios.TCSAFLUSH, old_term_settings)
+            except Exception:
+                pass
         os.system("stty echo 2>/dev/null")
 
         if data_log and not is_saved:
             save_log_to_csv(data_log)
 
         print("\n⚙️ 로봇 및 하드웨어 안전 정리 중...")
-        set_conveyor_do(robot, False)
-        set_suction(robot, False)
-        robot.stop()
+        if robot_connected:
+            set_conveyor_do(robot, False)
+            set_suction(robot, False)
+            robot.stop()
 
-        if in_recovery:
-            print("⚠️ 복구 진행 중 종료 감지 — 안전 설정 ON 강제 복원")
-            robot.finish_safety_recovery(resume_rt=False)
+            if in_recovery:
+                print("⚠️ 복구 진행 중 종료 감지 — 안전 설정 ON 강제 복원")
+                robot.finish_safety_recovery(resume_rt=False)
 
-        wait_end = time.monotonic() + 0.1
-        while time.monotonic() < wait_end:
-            pass
+            wait_end = time.monotonic() + 0.1
+            while time.monotonic() < wait_end:
+                pass
 
-        stop_wait_count = 0
-        last_stop_q = None
-        while stop_wait_count < 60:
-            act_q = robot.actual_angles
-            if act_q is not None and (
-                last_stop_q is None or not np.array_equal(act_q, last_stop_q)
-            ):
-                last_stop_q = act_q.copy()
-                stop_wait_count += 1
+            if rt_connected:
+                stop_wait_count = 0
+                last_stop_q = None
+                while stop_wait_count < 60:
+                    act_q = robot.actual_angles
+                    if act_q is not None and (
+                        last_stop_q is None or not np.array_equal(act_q, last_stop_q)
+                    ):
+                        last_stop_q = act_q.copy()
+                        stop_wait_count += 1
 
         if hasattr(robot, "stop_flange_udp"):
             try:
                 robot.stop_flange_udp()
+                udp_connected = False
                 print("🔗 Flange UDP 스트리밍 중단 완료")
             except Exception as e:
                 print(f"⚠️ Flange UDP 해제 예외: {e}")
 
-        robot.servo_off()
-        robot.disconnect_rt()
-        robot.close_connection()
+        if servo_enabled:
+            robot.servo_off()
+        if rt_connected:
+            robot.disconnect_rt()
+        if robot_connected:
+            robot.close_connection()
 
         if not ended_with_error:
             sys_state_pub.write(SystemState.IDLE)
 
+        atexit.unregister(_cleanup_udp_only)
         print("🏁 시스템 및 컨베이어 완전 종료 완료")
 
 
