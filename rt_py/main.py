@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import argparse
 import csv
 from datetime import datetime
 from enum import IntEnum
@@ -32,6 +31,9 @@ CAM_TCP_ROT = (0.0, 35.0, 0.0)  # C++ 기준: Pitch 20.0 deg
 # SUCTION_TCP_POS = (0.0, 0.0, 0.32)        # C++ SUC_Z 기준 0.255m
 SUCTION_TCP_POS = (0.0, 0.0, 0.275)  # C++ SUC_Z 기준 0.255m
 SUCTION_TCP_ROT = (0.0, 0.0, 0.0)
+
+ROBOT_IP = "192.168.100.200"
+MODEL_NAME = "hcr14"
 
 RTSS_TARGET_IP = "192.168.100.2"
 RTSS_TARGET_PORT = 9000
@@ -332,30 +334,6 @@ def parse_raw_detection(frame):
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="HCR14 실시간 트래킹 피킹 + 충돌 자동 복구 + SystemShm 상태 공유"
-    )
-    parser.add_argument("--ip", type=str, default="192.168.100.200", help="로봇 컨트롤 박스 IP")
-    parser.add_argument("--rtss-ip", type=str, default=RTSS_TARGET_IP, help="RTSS UDP 수신 PC IP")
-    parser.add_argument("--rtss-port", type=int, default=RTSS_TARGET_PORT, help="RTSS UDP 수신 포트")
-    parser.add_argument(
-        "--sensitivity",
-        type=float,
-        default=COLLISION_SENSITIVITY,
-        help="충돌 감지 민감도 1~100%% (기본값: 상단 COLLISION_SENSITIVITY)",
-    )
-    parser.add_argument(
-        "--recovery-delay",
-        type=float,
-        default=RECOVERY_DELAY_SEC,
-        help="충돌 정지 후 락 해제 전 안정화 대기 시간(초)",
-    )
-    args = parser.parse_args()
-
-    ROBOT_IP = args.ip
-    MODEL_NAME = "hcr14"
-    recovery_delay_sec = args.recovery_delay
-
     # 1. SystemShm 연결 (실시간 로봇 상태 공유)
     sys_shm = None
     sys_state_writer = None
@@ -384,22 +362,22 @@ def main():
         sys_state_pub.write(SystemState.ERROR)
         return
 
-    if args.sensitivity is not None:
-        if robot.change_collision_sensitivity(args.sensitivity):
-            print(f"🛡️ [충돌 민감도 설정 완료] {args.sensitivity:.1f}%")
+    if COLLISION_SENSITIVITY is not None:
+        if robot.change_collision_sensitivity(COLLISION_SENSITIVITY):
+            print(f"🛡️ [충돌 민감도 설정 완료] {COLLISION_SENSITIVITY:.1f}%")
         else:
-            print(f"⚠️ [충돌 민감도 설정 실패] 요청값: {args.sensitivity:.1f}%")
+            print(f"⚠️ [충돌 민감도 설정 실패] 요청값: {COLLISION_SENSITIVITY:.1f}%")
     drain_alarms(robot)
 
     # 3. Flange RTSS UDP 브릿지 연결
     try:
-        if robot.conn_flange_udp(args.rtss_ip, args.rtss_port, RTSS_TARGET_HZ):
+        if robot.conn_flange_udp(RTSS_TARGET_IP, RTSS_TARGET_PORT, RTSS_TARGET_HZ):
             print(
-                f"🔗 [Flange UDP 브릿지 완료] {args.rtss_ip}:{args.rtss_port} ({RTSS_TARGET_HZ}Hz) 스트리밍 시작."
+                f"🔗 [Flange UDP 브릿지 완료] {RTSS_TARGET_IP}:{RTSS_TARGET_PORT} ({RTSS_TARGET_HZ}Hz) 스트리밍 시작."
             )
         else:
             print(
-                f"⚠️ [Flange UDP 브릿지 실패] {args.rtss_ip}:{args.rtss_port} 설정 실패."
+                f"⚠️ [Flange UDP 브릿지 실패] {RTSS_TARGET_IP}:{RTSS_TARGET_PORT} 설정 실패."
             )
     except Exception as e:
         print(f"⚠️ [Flange UDP 브릿지 예외]: {e}")
@@ -549,7 +527,7 @@ def main():
                         state_entry_tick = total_ticks
                         sys_state_pub.write(SystemState.ERROR)
                         print(
-                            f"\n🚨 충돌/안전 정지 감지! 자동 복구 #{recovery_count} 준비 ({recovery_delay_sec:.1f}s 안정화 대기)..."
+                            f"\n🚨 충돌/안전 정지 감지! 자동 복구 #{recovery_count} 준비 ({RECOVERY_DELAY_SEC:.1f}s 안정화 대기)..."
                         )
                         continue
 
@@ -758,7 +736,7 @@ def main():
                 # 8. 충돌 후 안정화 대기 -> 소프트웨어 락 해제 및 홈 복귀 시작
                 # -------------------------------------------------------------
                 elif state == State.RECOVER_WAIT:
-                    if (time.monotonic() - recover_wait_start) >= recovery_delay_sec:
+                    if (time.monotonic() - recover_wait_start) >= RECOVERY_DELAY_SEC:
                         drain_alarms(robot)
                         print(
                             "\n🛠️  [자동 복구] 안전 설정 OFF → Servo ON → 홈포인트 복귀 시작"
