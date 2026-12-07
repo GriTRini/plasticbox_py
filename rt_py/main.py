@@ -334,6 +334,9 @@ def parse_raw_detection(frame):
 
 
 def main():
+    # config_rpc.ini의 상대경로(./log, ./kinematics)가 항상 rt_py 기준으로 동작하도록 작업 디렉터리 고정
+    os.chdir(_RT_PY_DIR)
+
     # 1. SystemShm 연결 (실시간 로봇 상태 공유)
     sys_shm = None
     sys_state_writer = None
