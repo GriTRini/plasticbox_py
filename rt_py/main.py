@@ -21,7 +21,6 @@ if _RT_PY_DIR not in sys.path:
 LOG_DIR = os.path.join(_RT_PY_DIR, "uon_log")
 
 from robot import Robot
-from shm_detection import DetectionShm
 from system_shm_py import SystemShm
 
 # ==============================================================================
@@ -357,15 +356,7 @@ def main():
     MODEL_NAME = "hcr14"
     recovery_delay_sec = args.recovery_delay
 
-    # 1. DetectionShm 연결
-    try:
-        shm = DetectionShm(is_owner=False)
-        print("🔗 [SHM 연결 완료] DetectionShm 공유 메모리 매핑 성공.")
-    except Exception as e:
-        print(f"❌ [SHM 연결 실패]: {e}")
-        return
-
-    # 1-2. SystemShm 연결 (실시간 로봇 상태 공유)
+    # 1. SystemShm 연결 (실시간 로봇 상태 공유)
     sys_shm = None
     sys_state_writer = None
     try:
@@ -391,7 +382,6 @@ def main():
     ):
         print("❌ 로봇 연결 또는 서보 온 실패")
         sys_state_pub.write(SystemState.ERROR)
-        shm.close()
         return
 
     if args.sensitivity is not None:
@@ -566,14 +556,14 @@ def main():
                 # 현재 FSM 상태에 맞춰 SystemShm 상태 코드 동기화
                 sys_state_pub.write_for_state(state)
 
-                frame = shm.read()
-                is_valid, xy_pos, det_ts = parse_raw_detection(frame)
+                # TODO: 외부 비전/인식 모듈에서 타깃 좌표 수신 시 아래 값 갱신
+                is_valid, xy_pos, det_ts, seq_id = False, None, 0.0, last_seq_id
 
-                if is_valid and frame.sequence_id != last_seq_id:
+                if is_valid and xy_pos is not None and seq_id != last_seq_id:
                     cand_x, cand_y = xy_pos
                     tracked_x, tracked_y = cand_x, cand_y
                     has_detected_ever = True
-                    last_seq_id = frame.sequence_id
+                    last_seq_id = seq_id
                     capture_ts = det_ts
 
                 # -------------------------------------------------------------
@@ -921,19 +911,6 @@ def main():
 
         if not ended_with_error:
             sys_state_pub.write(SystemState.IDLE)
-
-        if sys_shm is not None and hasattr(sys_shm, "close"):
-            try:
-                sys_shm.close()
-                print("🔗 SystemShm 연결 해제 완료")
-            except Exception as e:
-                print(f"⚠️ SystemShm 해제 예외: {e}")
-
-        try:
-            shm.close()
-            print("🔗 DetectionShm 연결 해제 완료")
-        except Exception as e:
-            print(f"⚠️ SHM 해제 예외: {e}")
 
         print("🏁 시스템 및 컨베이어 완전 종료 완료")
 
