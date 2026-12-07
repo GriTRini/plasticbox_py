@@ -1,0 +1,2 @@
+경로 등록: python3 -c "import site, os; p = site.getsitepackages()[0]; open(os.path.join(p, 'uon_rt.pth'), 'w').write('/home/uon/uon_rt/rt_py/example/sim\n/home/uon/uon_rt/rt_py\n')"
+경로 확인: python3 -c "import sys; print('\n'.join(sys.path))"
