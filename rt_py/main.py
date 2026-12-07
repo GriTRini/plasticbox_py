@@ -674,7 +674,9 @@ def main():
         set_conveyor_do(robot, False)
         set_suction(robot, False)
         robot.stop()
-        time.sleep(0.1)
+        wait_end = time.monotonic() + 0.1
+        while time.monotonic() < wait_end:
+            pass
 
         stop_wait_count = 0
         last_stop_q = None
