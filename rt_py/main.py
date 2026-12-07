@@ -138,8 +138,9 @@ class State(IntEnum):
     PLACE_DROP = 5  # 5. 현재 순서의 엔드포인트(PLACE_DROP_LIST[idx]) 이동 후 석션 OFF
     RETRACT_APPROACH = 6  # 6. 배치 후 고정 어프로치(PLACE_APPROACH_DEG)로 후퇴
     RETURNING_HOME = 7  # 7. 홈 포인트 복귀
-    RECOVER_WAIT = 8  # 8. 충돌/안전 위반 감지 후 안정화 대기 -> 락 해제 및 홈 복귀 시작
-    RECOVER_HOME = 9  # 9. 충돌 복구 중 홈 포인트 이동 완료 대기 -> 안전 설정 재활성화
+    RECOVER_WAIT = 8  # 8. 충돌/안전 위반 감지 후 안정화 대기 -> 락 해제
+    RECOVER_LIFT = 9  # 9. 작업 중 충돌 복구: 기존 홈 높이(cam_home_z)까지 Z축 수직 상승
+    RECOVER_HOME = 10  # 10. 충돌 복구: 홈 포인트 이동 완료 대기 -> 안전 설정 재활성화
 
 
 class SystemState(IntEnum):
@@ -161,6 +162,7 @@ STATE_TO_SYSTEM_SHM = {
     State.RETRACT_APPROACH: SystemState.PLACING,
     State.RETURNING_HOME: SystemState.PLACING,
     State.RECOVER_WAIT: SystemState.ERROR,
+    State.RECOVER_LIFT: SystemState.ERROR,
     State.RECOVER_HOME: SystemState.ERROR,
 }
 
@@ -253,29 +255,85 @@ def is_key_pressed() -> bool:
     return bool(dr)
 
 
-def move_to_home_sync(robot: Robot):
-    print("\n🏠 [TrapJ] 홈 포인트로 이동 시작...")
+def move_to_home_sync(
+    robot: Robot, sys_state_pub: Optional[SystemStatePublisher] = None
+) -> bool:
+    """초기 셋팅 시 홈 포인트로 이동하며, 도중 충돌 시 복구 후 다시 홈 포인트로 이동합니다."""
+    print("\n🏠 [TrapJ] 초기 홈 포인트로 이동 시작...")
     set_camera_tool(robot)
     set_conveyor_do(robot, False)
     set_suction(robot, False)
-    robot.trapj(HOME_JOINT_DEG.copy())
+    drain_alarms(robot)
+    if not robot.trapj(HOME_JOINT_DEG.copy()):
+        print("❌ 초기 홈 포인트 TrapJ 명령 전송 실패")
+        return False
 
     count = 0
     init_skip_ticks = 15
     last_act_q = None
+    in_recovery = False
 
-    while True:
-        act_q = robot.actual_angles
-        if act_q is not None and (
-            last_act_q is None or not np.array_equal(act_q, last_act_q)
-        ):
-            last_act_q = act_q.copy()
-            count += 1
-            if count > init_skip_ticks and robot.goal_reached(
-                q_th=0.1, p_th=0.002, v_th=0.5
+    try:
+        while True:
+            act_q = robot.actual_angles
+            if act_q is not None and (
+                last_act_q is None or not np.array_equal(act_q, last_act_q)
             ):
-                print(f"✅ 홈 포인트 도달 완료 (Ticks: {count})")
-                break
+                last_act_q = act_q.copy()
+                count += 1
+
+                # 초기 홈 이동 중에도 실시간 충돌/비상정지 감시
+                if not in_recovery:
+                    alarm_status = check_robot_alarm(robot)
+                    if alarm_status == "ESTOP":
+                        robot.stop()
+                        if sys_state_pub is not None:
+                            sys_state_pub.write(SystemState.ERROR)
+                        print("\n🛑 [초기 홈 이동] 비상정지 버튼 눌림 — SW 복구 불가 (종료)")
+                        return False
+                    elif alarm_status == "COLLISION":
+                        robot.stop()
+                        if sys_state_pub is not None:
+                            sys_state_pub.write(SystemState.ERROR)
+                        print(
+                            f"\n🚨 [초기 홈 이동 중 충돌 감지] {RECOVERY_DELAY_SEC:.1f}s 안정화 대기 후 복구 및 홈 재이동..."
+                        )
+                        wait_end = time.monotonic() + RECOVERY_DELAY_SEC
+                        while time.monotonic() < wait_end:
+                            pass
+
+                        drain_alarms(robot)
+                        if not robot.begin_safety_recovery(use_direct_teaching=False):
+                            print("❌ [초기 홈 이동] 소프트웨어 락 해제 실패")
+                            return False
+                        in_recovery = True
+
+                        if not robot.trapj(HOME_JOINT_DEG.copy()):
+                            print("❌ [초기 홈 이동] 복구 후 홈 TrapJ 명령 전송 실패")
+                            return False
+                        count = 0
+                        continue
+
+                q_tol = 0.5 if in_recovery else 0.1
+                v_tol = 1.0 if in_recovery else 0.5
+                if count > init_skip_ticks and robot.goal_reached(
+                    q_th=q_tol, p_th=0.002, v_th=v_tol
+                ):
+                    if in_recovery:
+                        print("\n🏠 [초기 홈 복구 도달] 안전 설정 ON 및 충돌 상태 초기화")
+                        if not robot.finish_safety_recovery(resume_rt=True):
+                            print("❌ [초기 홈 이동] 안전 설정 재활성화 실패")
+                            if sys_state_pub is not None:
+                                sys_state_pub.write(SystemState.ERROR)
+                            return False
+                        in_recovery = False
+                        drain_alarms(robot)
+                    print(f"✅ 홈 포인트 도달 완료 (Ticks: {count})")
+                    return True
+    finally:
+        if in_recovery:
+            print("⚠️ [초기 홈 이동] 복구 중 중단 감지 — 안전 설정 ON 강제 복원")
+            robot.finish_safety_recovery(resume_rt=False)
 
 
 def save_log_to_csv(data_buffer: list, prefix: str = "robot_tracking_log"):
@@ -387,7 +445,14 @@ def main():
 
     set_conveyor_do(robot, False)
     set_suction(robot, False)
-    move_to_home_sync(robot)
+    if not move_to_home_sync(robot, sys_state_pub):
+        print("❌ 초기 홈 포인트 이동 실패 — 안전 종료합니다.")
+        if hasattr(robot, "stop_flange_udp"):
+            robot.stop_flange_udp()
+        robot.servo_off()
+        robot.disconnect_rt()
+        robot.close_connection()
+        return
     drain_alarms(robot)
 
     old_term_settings = termios.tcgetattr(sys.stdin)
@@ -407,6 +472,8 @@ def main():
     drop_off_time = None
     state_entry_tick = 0
     recover_wait_start = 0.0
+    recover_lift_start = 0.0
+    recover_lift_timeout_sec = 5.0
     recovery_count = 0
     in_recovery = False
     ended_with_error = False
@@ -509,7 +576,11 @@ def main():
                 loop_wall_time = time.time()
 
                 # hcr_robot.hpp 실시간 알람/충돌 상태 감시
-                if state not in (State.RECOVER_WAIT, State.RECOVER_HOME):
+                if state not in (
+                    State.RECOVER_WAIT,
+                    State.RECOVER_LIFT,
+                    State.RECOVER_HOME,
+                ):
                     alarm_status = check_robot_alarm(robot)
                     if alarm_status == "ESTOP":
                         robot.stop()
@@ -736,13 +807,13 @@ def main():
                             is_saved = True
 
                 # -------------------------------------------------------------
-                # 8. 충돌 후 안정화 대기 -> 소프트웨어 락 해제 및 홈 복귀 시작
+                # 8. 충돌 후 안정화 대기 -> 소프트웨어 락 해제 -> 안전 높이(cam_home_z) 상승 또는 홈 이동
                 # -------------------------------------------------------------
                 elif state == State.RECOVER_WAIT:
                     if (time.monotonic() - recover_wait_start) >= RECOVERY_DELAY_SEC:
                         drain_alarms(robot)
                         print(
-                            "\n🛠️  [자동 복구] 안전 설정 OFF → Servo ON → 홈포인트 복귀 시작"
+                            "\n🛠️  [자동 복구] 안전 설정 OFF → Servo ON → 안전 높이 상승 확인"
                         )
                         if not robot.begin_safety_recovery(use_direct_teaching=False):
                             print("❌ 소프트웨어 락 해제 실패 — 안전을 위해 종료합니다.")
@@ -751,17 +822,67 @@ def main():
                             break
                         in_recovery = True
 
+                        cur_tmat = robot.cmd_tmat.copy()
+                        cur_z = float(cur_tmat[2, 3])
+                        if cur_z < (cam_home_z - 0.01):
+                            lift_tmat = cur_tmat.copy()
+                            lift_tmat[2, 3] = cam_home_z
+                            print(
+                                f"\n⬆️  [자동 복구] 2차 충돌 방지 Z축 상승 시작: {cur_z:.3f}m -> {cam_home_z:.3f}m"
+                            )
+                            if not robot.attrl(
+                                lift_tmat, kp=40.0, attrj_kp=150.0, target_speed=0.15
+                            ):
+                                print("❌ 복구 Z축 상승 attrl 명령 전송 실패")
+                                sys_state_pub.write(SystemState.ERROR)
+                                ended_with_error = True
+                                break
+                            recover_lift_start = time.monotonic()
+                            state = State.RECOVER_LIFT
+                            state_entry_tick = total_ticks
+                        else:
+                            print(
+                                f"\n🏠 [자동 복구] 현재 높이({cur_z:.3f}m) 충분 -> 홈포인트로 이동 시작"
+                            )
+                            if not robot.trapj(HOME_JOINT_DEG.copy()):
+                                print("❌ 홈 복귀 TrapJ 명령 전송 실패")
+                                sys_state_pub.write(SystemState.ERROR)
+                                ended_with_error = True
+                                break
+                            state = State.RECOVER_HOME
+                            state_entry_tick = total_ticks
+
+                # -------------------------------------------------------------
+                # 9. 충돌 복구 Z축 안전 높이(cam_home_z) 상승 대기 -> 홈포인트 이동 시작
+                # -------------------------------------------------------------
+                elif state == State.RECOVER_LIFT:
+                    cur_z = float(robot.cmd_tmat[2, 3])
+                    lift_done = abs(cur_z - cam_home_z) <= 0.01
+                    lift_timeout = (
+                        time.monotonic() - recover_lift_start
+                    ) >= recover_lift_timeout_sec
+                    if (total_ticks - state_entry_tick) > 15 and (
+                        lift_done or lift_timeout
+                    ):
+                        if lift_timeout and not lift_done:
+                            print(
+                                f"\n⚠️ [자동 복구] Z축 상승 타임아웃 (현재 Z={cur_z:.3f}m) -> 홈포인트 이동 전환"
+                            )
+                        else:
+                            print(
+                                f"\n⬆️  [자동 복구] 안전 높이 도달 (Z={cur_z:.3f}m) -> 홈포인트로 이동 시작"
+                            )
+                        robot.stop()
                         if not robot.trapj(HOME_JOINT_DEG.copy()):
                             print("❌ 홈 복귀 TrapJ 명령 전송 실패")
                             sys_state_pub.write(SystemState.ERROR)
                             ended_with_error = True
                             break
-
                         state = State.RECOVER_HOME
                         state_entry_tick = total_ticks
 
                 # -------------------------------------------------------------
-                # 9. 충돌 복구 홈포인트 도달 대기 -> 안전 설정 재활성화
+                # 10. 충돌 복구 홈포인트 도달 대기 -> 안전 설정 재활성화
                 # -------------------------------------------------------------
                 elif state == State.RECOVER_HOME:
                     if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
@@ -832,6 +953,7 @@ def main():
                         "RETRACT_APPR",
                         "RETURNING",
                         "RECOVER_WAIT",
+                        "RECOVER_LIFT",
                         "RECOVER_HOME",
                     ]
                     cur_tcp = robot.cmd_tmat[:3, 3]
