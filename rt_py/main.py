@@ -10,6 +10,7 @@ import sys
 import termios
 import time
 import tty
+from typing import Optional
 import numpy as np
 
 _RT_PY_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -20,6 +21,7 @@ LOG_DIR = os.path.join(_RT_PY_DIR, "uon_log")
 
 from robot import Robot
 from shm_detection import DetectionShm
+from system_shm_py import SystemShm
 
 # ==============================================================================
 # 1. 툴 및 하드웨어 파라미터 정의 (단위: m, deg)
@@ -36,6 +38,16 @@ RTSS_TARGET_PORT = 9000
 RTSS_TARGET_HZ = 500
 CONVEYOR_FORWARD = 0
 CONVEYOR_POWER = 2
+
+# SystemShm 상태 공유 설정
+SYSTEM_SHM_NAME = "system_shm"
+SYSTEM_SHM_CLIENT_NAME = "StateProducer"
+SYSTEM_SHM_TIMEOUT_MS = 5000
+
+# 충돌 감지 및 자동 복구 설정
+COLLISION_SENSITIVITY: Optional[float] = None  # 충돌 민감도 1~100% (None이면 기존 설정 유지)
+RECOVERY_DELAY_SEC = 1.00                      # 충돌 정지 후 락 해제 전 안정화 대기 시간 (초)
+RECOVERABLE_GROUPS = {"COLLISION_DETECTED", "SAFETY_VIOLATED"}
 
 # 석션 디지털 출력 포트 번호
 SUCTION_PINS = [3, 4, 5, 6]
@@ -124,6 +136,75 @@ class State(IntEnum):
     PLACE_DROP = 5  # 5. 현재 순서의 엔드포인트(PLACE_DROP_LIST[idx]) 이동 후 석션 OFF
     RETRACT_APPROACH = 6  # 6. 배치 후 고정 어프로치(PLACE_APPROACH_DEG)로 후퇴
     RETURNING_HOME = 7  # 7. 홈 포인트 복귀
+    RECOVER_WAIT = 8  # 8. 충돌/안전 위반 감지 후 안정화 대기 -> 락 해제 및 홈 복귀 시작
+    RECOVER_HOME = 9  # 9. 충돌 복구 중 홈 포인트 이동 완료 대기 -> 안전 설정 재활성화
+
+
+class SystemState(IntEnum):
+    IDLE = 0
+    SERVOING = 2
+    PICKING = 3
+    PLACING = 4
+    ERROR = 5
+
+
+# 내부 FSM 상태 -> system_shm 상태 코드 매핑 (작업 방식에 맞춰 자유롭게 변경 가능)
+STATE_TO_SYSTEM_SHM = {
+    State.IDLE: SystemState.IDLE,
+    State.FOLLOW_WITH_CAMERA: SystemState.SERVOING,
+    State.PICK_WITH_SUCTION: SystemState.PICKING,
+    State.LIFT_AFTER_PICK: SystemState.PICKING,
+    State.PLACE_APPROACH: SystemState.PLACING,
+    State.PLACE_DROP: SystemState.PLACING,
+    State.RETRACT_APPROACH: SystemState.PLACING,
+    State.RETURNING_HOME: SystemState.PLACING,
+    State.RECOVER_WAIT: SystemState.ERROR,
+    State.RECOVER_HOME: SystemState.ERROR,
+}
+
+
+class SystemStatePublisher:
+    """system_shm 상태 값이 바뀔 때만 state.write()를 호출합니다."""
+
+    def __init__(self, state_writer):
+        self._writer = state_writer
+        self._last_code: Optional[int] = None
+
+    def write(self, code: int) -> None:
+        code_int = int(code)
+        if self._writer is None or self._last_code == code_int:
+            return
+        try:
+            self._writer.write(code_int)
+            self._last_code = code_int
+        except Exception as e:
+            print(f"\n⚠️ [SystemShm 상태 기록 예외]: {e}")
+
+    def write_for_state(self, fsm_state: State) -> None:
+        self.write(STATE_TO_SYSTEM_SHM.get(fsm_state, SystemState.IDLE))
+
+
+def drain_alarms(robot: Robot) -> None:
+    """알람 큐에 남아있는 이벤트를 모두 비웁니다."""
+    while robot.pop_alarm() is not None:
+        pass
+
+
+def check_robot_alarm(robot: Robot) -> str:
+    """
+    hcr_robot.hpp의 실시간 이벤트 콜백(pop_alarm)을 확인하여 로봇 상태를 반환합니다.
+    반환값: "NONE" | "COLLISION" | "ESTOP"
+    """
+    while (alarm := robot.pop_alarm()) is not None:
+        grp_name, detail, extra = alarm.param
+        ts_str = alarm.time.strftime("%H:%M:%S.%f")[:-3]
+        print(f"\n[{ts_str}] [LV{alarm.level}] {grp_name} | {detail} | {extra}")
+
+        if detail == "EMG_PUSHED":
+            return "ESTOP"
+        if grp_name in RECOVERABLE_GROUPS or alarm.level >= 3:
+            return "COLLISION"
+    return "NONE"
 
 
 def set_camera_tool(robot: Robot):
@@ -262,6 +343,22 @@ def main():
         print(f"❌ [SHM 연결 실패]: {e}")
         return
 
+    # 1-2. SystemShm 연결 (실시간 로봇 상태 공유)
+    sys_shm = None
+    sys_state_writer = None
+    try:
+        sys_shm = SystemShm(
+            shm_name=SYSTEM_SHM_NAME,
+            is_owner=False,
+            client_name=SYSTEM_SHM_CLIENT_NAME,
+            timeout_ms=SYSTEM_SHM_TIMEOUT_MS,
+        )
+        sys_state_writer = sys_shm.state()
+        print(f"🔗 [SystemShm 연결 완료] '{SYSTEM_SHM_NAME}' 상태 공유 활성화.")
+    except Exception as e:
+        print(f"⚠️ [SystemShm 연결 실패 - 상태 공유 비활성화]: {e}")
+    sys_state_pub = SystemStatePublisher(sys_state_writer)
+
     # 2. 로봇 실시간 연결
     robot = Robot(model_name=MODEL_NAME, update_dt_ms=1)
     print(f"🤖 [{MODEL_NAME.upper()}] 로봇 실시간 연결 시도 중 ({ROBOT_IP})...")
@@ -271,8 +368,15 @@ def main():
         or not robot.servo_on()
     ):
         print("❌ 로봇 연결 또는 서보 온 실패")
+        sys_state_pub.write(SystemState.ERROR)
         shm.close()
+        if sys_shm is not None and hasattr(sys_shm, "close"):
+            sys_shm.close()
         return
+
+    if COLLISION_SENSITIVITY is not None:
+        robot.change_collision_sensitivity(COLLISION_SENSITIVITY)
+    drain_alarms(robot)
 
     # 3. Flange RTSS UDP 브릿지 연결
     try:
@@ -290,6 +394,7 @@ def main():
     set_conveyor_do(robot, False)
     set_suction(robot, False)
     move_to_home_sync(robot)
+    drain_alarms(robot)
 
     old_term_settings = termios.tcgetattr(sys.stdin)
     tty.setcbreak(sys.stdin.fileno())
@@ -307,8 +412,13 @@ def main():
     suction_on_time = None
     drop_off_time = None
     state_entry_tick = 0
+    recover_wait_start = 0.0
+    recovery_count = 0
+    in_recovery = False
+    ended_with_error = False
 
     state = State.IDLE
+    sys_state_pub.write_for_state(state)
     current_time = 0.0
 
     # C++ R_downward 회전 행렬
@@ -403,6 +513,35 @@ def main():
                 total_ticks += 1
                 current_time += CONTROL_DT_SEC
                 loop_wall_time = time.time()
+
+                # hcr_robot.hpp 실시간 알람/충돌 상태 감시
+                if state not in (State.RECOVER_WAIT, State.RECOVER_HOME):
+                    alarm_status = check_robot_alarm(robot)
+                    if alarm_status == "ESTOP":
+                        robot.stop()
+                        set_conveyor_do(robot, False)
+                        set_suction(robot, False)
+                        sys_state_pub.write(SystemState.ERROR)
+                        ended_with_error = True
+                        print("\n🛑 티치팬던트 비상정지 버튼 눌림 — SW 복구 불가 (종료)")
+                        break
+                    elif alarm_status == "COLLISION":
+                        robot.stop()
+                        set_conveyor_do(robot, False)
+                        set_suction(robot, False)
+                        set_camera_tool(robot)
+                        recovery_count += 1
+                        recover_wait_start = time.monotonic()
+                        state = State.RECOVER_WAIT
+                        state_entry_tick = total_ticks
+                        sys_state_pub.write(SystemState.ERROR)
+                        print(
+                            f"\n🚨 충돌/안전 정지 감지! 자동 복구 #{recovery_count} 준비 ({RECOVERY_DELAY_SEC:.1f}s 안정화 대기)..."
+                        )
+                        continue
+
+                # 현재 FSM 상태에 맞춰 SystemShm 상태 코드 동기화
+                sys_state_pub.write_for_state(state)
 
                 frame = shm.read()
                 is_valid, xy_pos, det_ts = parse_raw_detection(frame)
@@ -597,9 +736,60 @@ def main():
                         )
                         set_conveyor_do(robot, False)
                         state = State.IDLE
+                        sys_state_pub.write_for_state(state)
                         if data_log and not is_saved:
                             save_log_to_csv(data_log)
                             is_saved = True
+
+                # -------------------------------------------------------------
+                # 8. 충돌 후 안정화 대기 -> 소프트웨어 락 해제 및 홈 복귀 시작
+                # -------------------------------------------------------------
+                elif state == State.RECOVER_WAIT:
+                    if (time.monotonic() - recover_wait_start) >= RECOVERY_DELAY_SEC:
+                        drain_alarms(robot)
+                        print(
+                            "\n🛠️  [자동 복구] 안전 설정 OFF → Servo ON → 홈포인트 복귀 시작"
+                        )
+                        if not robot.begin_safety_recovery(use_direct_teaching=False):
+                            print("❌ 소프트웨어 락 해제 실패 — 안전을 위해 종료합니다.")
+                            sys_state_pub.write(SystemState.ERROR)
+                            ended_with_error = True
+                            break
+                        in_recovery = True
+
+                        if not robot.trapj(HOME_JOINT_DEG.copy()):
+                            print("❌ 홈 복귀 TrapJ 명령 전송 실패")
+                            sys_state_pub.write(SystemState.ERROR)
+                            ended_with_error = True
+                            break
+
+                        state = State.RECOVER_HOME
+                        state_entry_tick = total_ticks
+
+                # -------------------------------------------------------------
+                # 9. 충돌 복구 홈포인트 도달 대기 -> 안전 설정 재활성화
+                # -------------------------------------------------------------
+                elif state == State.RECOVER_HOME:
+                    if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
+                        q_th=0.5, v_th=1.0
+                    ):
+                        print(
+                            "\n🏠 [충돌 홈 복귀 완료] 안전 설정 ON 및 충돌 상태 초기화"
+                        )
+                        if not robot.finish_safety_recovery(resume_rt=True):
+                            print(
+                                "❌ 안전 설정 재활성화 실패 — 안전 설정을 확인하세요!"
+                            )
+                            sys_state_pub.write(SystemState.ERROR)
+                            ended_with_error = True
+                            break
+                        in_recovery = False
+                        drain_alarms(robot)
+                        state = State.IDLE
+                        sys_state_pub.write_for_state(state)
+                        print(
+                            f"\n🎉 [자동 복구 #{recovery_count} 완료] 홈 대기 전환 (SPACE로 재시작)"
+                        )
 
                 # 데이터 로깅
                 cmd_tcp = (
@@ -647,12 +837,14 @@ def main():
                         "PLACE_DROP",
                         "RETRACT_APPR",
                         "RETURNING",
+                        "RECOVER_WAIT",
+                        "RECOVER_HOME",
                     ]
                     cur_tcp = robot.cmd_tmat[:3, 3]
                     tgt_p = target_tmat[:3, 3]
                     detect_str = "DETECT" if is_valid else "BLIND "
                     sys.stdout.write(
-                        f"\r[{state_names[int(state)]:12s}|{detect_str}|Slot:{place_idx+1}/{num_place_targets}] "
+                        f"\r[{state_names[int(state)]:12s}|{detect_str}|Slot:{place_idx+1}/{num_place_targets}|Recov:{recovery_count}] "
                         f"Tgt: [{tgt_p[0]:.2f}, {tgt_p[1]:.2f}, {tgt_p[2]:.2f}] | "
                         f"TCP: [{cur_tcp[0]:.2f}, {cur_tcp[1]:.2f}, {cur_tcp[2]:.2f}] | Time: {current_time:.2f}s"
                     )
@@ -674,6 +866,11 @@ def main():
         set_conveyor_do(robot, False)
         set_suction(robot, False)
         robot.stop()
+
+        if in_recovery:
+            print("⚠️ 복구 진행 중 종료 감지 — 안전 설정 ON 강제 복원")
+            robot.finish_safety_recovery(resume_rt=False)
+
         wait_end = time.monotonic() + 0.1
         while time.monotonic() < wait_end:
             pass
@@ -698,6 +895,16 @@ def main():
         robot.servo_off()
         robot.disconnect_rt()
         robot.close_connection()
+
+        if not ended_with_error:
+            sys_state_pub.write(SystemState.IDLE)
+
+        if sys_shm is not None and hasattr(sys_shm, "close"):
+            try:
+                sys_shm.close()
+                print("🔗 SystemShm 연결 해제 완료")
+            except Exception as e:
+                print(f"⚠️ SystemShm 해제 예외: {e}")
 
         try:
             shm.close()
