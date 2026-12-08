@@ -31,7 +31,7 @@ CAM_TCP_POS = (0.0615, 0.0010, 0.0308)
 CAM_TCP_ROT = (0.0, 35.0, 0.0)  # C++ 기준: Pitch 20.0 deg
 
 # SUCTION_TCP_POS = (0.0, 0.0, 0.32)        # C++ SUC_Z 기준 0.255m
-SUCTION_TCP_POS = (0.0, 0.0, 0.275)  # C++ SUC_Z 기준 0.255m
+SUCTION_TCP_POS = (0.0, 0.0, 0.285)  # C++ SUC_Z 기준 0.255m
 SUCTION_TCP_ROT = (0.0, 0.0, 0.0)
 
 ROBOT_IP = "192.168.100.200"
@@ -51,6 +51,7 @@ SYSTEM_SHM_TIMEOUT_MS = 5000
 # 충돌 감지 및 자동 복구 설정
 COLLISION_SENSITIVITY: Optional[float] = 50.0  # 충돌 민감도 1~100% (1%=200N ~ 100%=20N, None이면 기존 설정 유지)
 RECOVERY_DELAY_SEC = 1.00                      # 충돌 정지 후 락 해제 전 안정화 대기 시간 (초)
+RECOVER_LIFT_Z_M = 0.600                       # 복구 시 이동할 안전 Z축 높이 (600mm = 0.600m)
 RECOVER_LIFT_TIMEOUT_SEC = 5.0                 # 복구 Z축 상승 최대 대기 시간 (초)
 RECOVERABLE_GROUPS = {"COLLISION_DETECTED", "SAFETY_VIOLATED"}
 
@@ -62,31 +63,34 @@ HOME_JOINT_DEG = np.array(
     [52.14, -129.7, -41.91, -121.63, 116.92, -43.49], dtype=np.float64
 )
 
-# 고정 어프로치 포인트
-PLACE_APPROACH_DEG = np.array(
-    [-68.14, -96.27, -105.68, -65.2, 90.01, -74.21], dtype=np.float64
+# 피킹 후 경유 포인트 (1번 -> 2번 -> 배치 위치, 복귀 시: 배치 위치 -> 2번 -> 홈)
+PLACE_VIA1_DEG = np.array(
+    [-52.01, -97.2, -86.05, -86.74, 90.0, -62.8], dtype=np.float64
+)
+PLACE_VIA2_DEG = np.array(
+    [-77.45, -91.54, -92.29, -86.16, 90.0, -88.24], dtype=np.float64
 )
 
 # 6개 배치 엔드포인트 리스트 (1번 ~ 6번 목표)
 PLACE_DROP_LIST = [
     np.array(
-        [-69.94, -125.03, -117.37, -27.06, 93.19, -74.20], dtype=np.float64
-    ),  # 1번 목표
+        [-83.35, -105.62, -131.1, -20.97, 98.34, -89.83], dtype=np.float64
+    ),  # 1번 놓는곳
     np.array(
-        [-69.86, -121.89, -132.10, -18.42, 97.86, -74.20], dtype=np.float64
-    ),  # 2번 목표
+        [-85.38, -104.66, -119.64, -33.89, 98.35, -89.81], dtype=np.float64
+    ),  # 2번 놓는곳
     np.array(
-        [-66.89, -124.90, -119.55, -18.80, 103.12, -64.92], dtype=np.float64
-    ),  # 3번 목표
+        [-84.04, -102.3, -126.66, -31.51, 117.2, -89.81], dtype=np.float64
+    ),  # 3번 놓는곳
     np.array(
-        [-66.52, -121.59, -123.18, -25.29, 109.48, -64.92], dtype=np.float64
-    ),  # 4번 목표
+        [-84.78, -105.04, -117.41, -36.04, 116.67, -89.81], dtype=np.float64
+    ),  # 4번 놓는곳
     np.array(
-        [-80.66, -124.69, -118.99, -16.91, 136.47, -74.2], dtype=np.float64
-    ),  # 5번 목표
+        [-84.14, -101.94, -127.05, -36.02, 131.62, -89.81], dtype=np.float64
+    ),  # 5번 놓는곳
     np.array(
-        [-79.45, -118.74, -120.49, -35.05, 136.81, -77.36], dtype=np.float64
-    ),  # 6번 목표
+        [-86.24, -103.91, -115.79, -39.32, 129.76, -89.81], dtype=np.float64
+    ),  # 6번 놓는곳
 ]
 
 # Z축 리프트 및 제어 파라미터
@@ -99,7 +103,7 @@ CAM_MAX_ROT_ACCEL = 2.0
 
 TRACK_KP = 40.0  # 석션 하강/상승 시 추종 게인
 ATTRJ_KP = 150.0
-MAX_LINEAR_SPEED = 0.9  # [수정 1] 컨베이어 속도(0.3m/s) 추격 여유 확보를 위해 0.5 -> 0.9 상향
+MAX_LINEAR_SPEED = 0.9  # 컨베이어 속도(0.3m/s) 추격 여유 확보를 위해 0.5 -> 0.9 상향
 TASK_KD = 1.2
 MAX_TASK_ACCEL = 2.0
 MAX_ROT_ACCEL = 5.0
@@ -133,17 +137,16 @@ CSV_HEADERS = [
 class State(IntEnum):
     IDLE = 0
     FOLLOW_WITH_CAMERA = 1  # 1. 카메라 TCP로 타깃 추종 및 속도 추정
-    PICK_WITH_SUCTION = (
-        2  # 2. 석션 전환 후 실시간 추종 하강 & Z 도달 후 1.0초 추종 흡착
-    )
-    LIFT_AFTER_PICK = 3  # 3. 실시간 추종(trackl) 유지하며 Z축 수직 상승
-    PLACE_APPROACH = 4  # 4. 고정 어프로치(PLACE_APPROACH_DEG) 이동
-    PLACE_DROP = 5  # 5. 현재 순서의 엔드포인트(PLACE_DROP_LIST[idx]) 이동 후 석션 OFF
-    RETRACT_APPROACH = 6  # 6. 배치 후 고정 어프로치(PLACE_APPROACH_DEG)로 후퇴
-    RETURNING_HOME = 7  # 7. 홈 포인트 복귀
-    RECOVER_WAIT = 8  # 8. 충돌/안전 위반 감지 후 안정화 대기 -> 락 해제
-    RECOVER_LIFT = 9  # 9. 충돌 복구: 처음 홈포인트 Z 높이(cam_home_z)까지 수직 상승
-    RECOVER_HOME = 10  # 10. 충돌 복구: 홈 포인트 이동 완료 대기 -> 안전 설정 재활성화
+    PICK_WITH_SUCTION = 2   # 2. 석션 전환 후 실시간 추종 하강 & Z 도달 후 1.0초 추종 흡착
+    LIFT_AFTER_PICK = 3     # 3. 실시간 추종(trackl) 유지하며 Z축 수직 상승
+    PLACE_VIA_1 = 4         # 4. 피킹 후 1번 경유 포인트(PLACE_VIA1_DEG) 이동
+    PLACE_VIA_2 = 5         # 5. 피킹 후 2번 경유 포인트(PLACE_VIA2_DEG) 이동
+    PLACE_DROP = 6          # 6. 현재 순서의 엔드포인트(PLACE_DROP_LIST[idx]) 이동 후 석션 OFF
+    RETRACT_VIA_2 = 7       # 7. 배치 후 2번 경유 포인트(PLACE_VIA2_DEG)로 후퇴
+    RETURNING_HOME = 8      # 8. 2번 경유 포인트 도달 후 홈 포인트 복귀
+    RECOVER_WAIT = 9        # 9. 충돌/안전 위반 감지 후 안정화 대기 -> 락 해제
+    RECOVER_LIFT = 10       # 10. 충돌 복구: 안전 Z 높이(600mm = 0.600m)까지 수직 상승
+    RECOVER_HOME = 11       # 11. 충돌 복구: 홈 포인트 이동 완료 대기 -> 안전 설정 재활성화
 
 
 class SystemState(IntEnum):
@@ -154,15 +157,16 @@ class SystemState(IntEnum):
     ERROR = 5
 
 
-# 내부 FSM 상태 -> system_shm 상태 코드 매핑 (작업 방식에 맞춰 자유롭게 변경 가능)
+# 내부 FSM 상태 -> system_shm 상태 코드 매핑
 STATE_TO_SYSTEM_SHM = {
     State.IDLE: SystemState.IDLE,
     State.FOLLOW_WITH_CAMERA: SystemState.SERVOING,
     State.PICK_WITH_SUCTION: SystemState.PICKING,
     State.LIFT_AFTER_PICK: SystemState.PICKING,
-    State.PLACE_APPROACH: SystemState.PLACING,
+    State.PLACE_VIA_1: SystemState.PLACING,
+    State.PLACE_VIA_2: SystemState.PLACING,
     State.PLACE_DROP: SystemState.PLACING,
-    State.RETRACT_APPROACH: SystemState.PLACING,
+    State.RETRACT_VIA_2: SystemState.PLACING,
     State.RETURNING_HOME: SystemState.PLACING,
     State.RECOVER_WAIT: SystemState.ERROR,
     State.RECOVER_LIFT: SystemState.ERROR,
@@ -451,7 +455,6 @@ def main():
     ended_with_error = False
     data_log = []
     is_saved = False
-    cleanup_done = False
 
     def _cleanup_udp_only():
         """예기치 못한 종료 시 최소한 RTSS UDP 스트리밍을 중단하는 atexit 안전망."""
@@ -566,7 +569,7 @@ def main():
         print("\n" + "=" * 80)
         print("🎮 조작 안내:")
         print(
-            f"  [SPACE] : 트래킹 시작 -> 흡착 -> 고정 어프로치 -> {num_place_targets}개 엔드포인트 순차 배치 -> 홈 복귀"
+            f"  [SPACE] : 트래킹 시작 -> 흡착 -> 경유1 -> 경유2 -> {num_place_targets}개 엔드포인트 순차 배치 -> 경유2 -> 홈 복귀"
         )
         print("  [R]     : 배치 목표 번호를 1번(1/6)으로 초기화")
         print("  [C]     : 비상 정지 -> 컨베이어/석션 정지 -> 홈 복귀 (CSV 자동 저장)")
@@ -658,7 +661,7 @@ def main():
                         state_entry_tick = total_ticks
                         sys_state_pub.write(SystemState.ERROR)
                         print(
-                            f"\n🚨 충돌/안전 정지 감지! 자동 복구 #{recovery_count} 준비 ({RECOVERY_DELAY_SEC:.1f}s 대기 -> 홈 Z높이 상승 후 홈 복귀)..."
+                            f"\n🚨 충돌/안전 정지 감지! 자동 복구 #{recovery_count} 준비 ({RECOVERY_DELAY_SEC:.1f}s 대기 -> Z={RECOVER_LIFT_Z_M:.3f}m 상승 후 홈 복귀)..."
                         )
                         continue
 
@@ -711,7 +714,6 @@ def main():
                         and pos_err < 0.05
                         and has_detected_ever
                     ):
-                        # [수정 3] 툴 전환 및 상태 전이만 수행 (중복 trackl 호출 제거)
                         set_suction_tool(robot)
                         target_tmat[2, 3] = pick_z
                         suction_on_time = None
@@ -766,7 +768,7 @@ def main():
                         state = State.LIFT_AFTER_PICK
 
                 # -------------------------------------------------------------
-                # 3. 실시간 추종 유지하며 Z축 수직 상승 (trackl)
+                # 3. 실시간 추종 유지하며 Z축 수직 상승 (trackl) -> 1번 경유 포인트 이동
                 # -------------------------------------------------------------
                 elif state == State.LIFT_AFTER_PICK:
                     target_tmat[:3, :3] = r_downward
@@ -791,17 +793,31 @@ def main():
                     cur_tcp_xyz = robot.cmd_tmat[:3, 3]
                     if abs(cur_tcp_xyz[2] - lift_z) <= z_reach_tol:
                         robot.stop()
-                        robot.trapj(PLACE_APPROACH_DEG.copy())
-                        state = State.PLACE_APPROACH
+                        robot.trapj(PLACE_VIA1_DEG.copy())
+                        state = State.PLACE_VIA_1
                         state_entry_tick = total_ticks
                         print(
-                            "\n⬆️ [Step 4] 상승 완료 -> 고정 어프로치(PLACE_APPROACH_DEG)로 이동 시작"
+                            "\n⬆️ [Step 4] 상승 완료 -> 1번 경유 포인트(PLACE_VIA1_DEG)로 이동 시작"
                         )
 
                 # -------------------------------------------------------------
-                # 4. 고정 어프로치 도달 (trapj) -> 현재 순서(place_idx)의 엔드포인트로 이동
+                # 4. 1번 경유 포인트 도달 (trapj) -> 2번 경유 포인트로 이동
                 # -------------------------------------------------------------
-                elif state == State.PLACE_APPROACH:
+                elif state == State.PLACE_VIA_1:
+                    if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
+                        q_th=0.3, v_th=0.5
+                    ):
+                        robot.trapj(PLACE_VIA2_DEG.copy())
+                        state = State.PLACE_VIA_2
+                        state_entry_tick = total_ticks
+                        print(
+                            "\n➡️ [Step 5] 1번 경유 도달 -> 2번 경유 포인트(PLACE_VIA2_DEG)로 이동 시작"
+                        )
+
+                # -------------------------------------------------------------
+                # 5. 2번 경유 포인트 도달 (trapj) -> 현재 순서(place_idx)의 엔드포인트로 이동
+                # -------------------------------------------------------------
+                elif state == State.PLACE_VIA_2:
                     if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
                         q_th=0.3, v_th=0.5
                     ):
@@ -811,11 +827,11 @@ def main():
                         state_entry_tick = total_ticks
                         drop_off_time = None
                         print(
-                            f"\n📍 [Step 5] 어프로치 도달 -> {place_idx + 1}번/{num_place_targets}번 엔드포인트로 하강 시작"
+                            f"\n📍 [Step 6] 2번 경유 도달 -> {place_idx + 1}번/{num_place_targets}번 놓는 곳으로 하강 시작"
                         )
 
                 # -------------------------------------------------------------
-                # 5. 엔드포인트 도달 -> 석션 OFF -> 고정 어프로치로 복귀
+                # 6. 엔드포인트 도달 -> 석션 OFF -> 2번 경유 포인트로 후퇴
                 # -------------------------------------------------------------
                 elif state == State.PLACE_DROP:
                     if drop_off_time is None:
@@ -828,17 +844,17 @@ def main():
                     elif (current_time - drop_off_time) >= drop_dwell_sec:
                         completed_slot = place_idx + 1
                         place_idx = (place_idx + 1) % num_place_targets
-                        robot.trapj(PLACE_APPROACH_DEG.copy())
-                        state = State.RETRACT_APPROACH
+                        robot.trapj(PLACE_VIA2_DEG.copy())
+                        state = State.RETRACT_VIA_2
                         state_entry_tick = total_ticks
                         print(
-                            f"\n📥 [Step 6] {completed_slot}번 엔드포인트 배치 완료 (석션 OFF) -> 고정 어프로치로 복귀 시작 (다음 목표: {place_idx + 1}번)"
+                            f"\n📥 [Step 7] {completed_slot}번 놓는 곳 배치 완료 (석션 OFF) -> 2번 경유 포인트로 복귀 시작 (다음 목표: {place_idx + 1}번)"
                         )
 
                 # -------------------------------------------------------------
-                # 6. 고정 어프로치 복귀 완료 (trapj) -> 홈 포인트로 이동
+                # 7. 2번 경유 포인트 복귀 완료 (trapj) -> 홈 포인트로 이동
                 # -------------------------------------------------------------
-                elif state == State.RETRACT_APPROACH:
+                elif state == State.RETRACT_VIA_2:
                     if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
                         q_th=0.3, v_th=0.5
                     ):
@@ -847,11 +863,11 @@ def main():
                         state = State.RETURNING_HOME
                         state_entry_tick = total_ticks
                         print(
-                            "\n🏠 [Step 7] 어프로치 복귀 완료 -> 홈 포인트로 이동 시작"
+                            "\n🏠 [Step 8] 2번 경유 복귀 완료 -> 홈 포인트로 이동 시작"
                         )
 
                 # -------------------------------------------------------------
-                # 7. 홈 포인트 복귀 완료
+                # 8. 홈 포인트 복귀 완료
                 # -------------------------------------------------------------
                 elif state == State.RETURNING_HOME:
                     if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
@@ -868,13 +884,13 @@ def main():
                             is_saved = True
 
                 # -------------------------------------------------------------
-                # 8. 충돌 후 안정화 대기 -> 소프트웨어 락 해제 -> 홈포인트 Z 높이(cam_home_z) 상승
+                # 9. 충돌 후 안정화 대기 -> 소프트웨어 락 해제 -> 안전 Z 높이(600mm) 상승
                 # -------------------------------------------------------------
                 elif state == State.RECOVER_WAIT:
                     if (time.monotonic() - recover_wait_start) >= RECOVERY_DELAY_SEC:
                         drain_alarms(robot)
                         print(
-                            "\n🛠️  [자동 복구] 안전 설정 OFF → Servo ON → 홈 Z높이 상승 확인"
+                            f"\n🛠️  [자동 복구] 안전 설정 OFF → Servo ON → Z={RECOVER_LIFT_Z_M:.3f}m 상승 확인"
                         )
                         if not robot.begin_safety_recovery(use_direct_teaching=False):
                             print("❌ 소프트웨어 락 해제 실패 — 안전을 위해 종료합니다.")
@@ -885,11 +901,11 @@ def main():
 
                         cur_tmat = robot.cmd_tmat.copy()
                         cur_z = float(cur_tmat[2, 3])
-                        if cur_z < (cam_home_z - 0.01):
+                        if cur_z < (RECOVER_LIFT_Z_M - 0.01):
                             lift_tmat = cur_tmat.copy()
-                            lift_tmat[2, 3] = cam_home_z
+                            lift_tmat[2, 3] = RECOVER_LIFT_Z_M
                             print(
-                                f"\n⬆️  [자동 복구] 홈 Z높이로 수직 상승 시작: {cur_z:.3f}m -> {cam_home_z:.3f}m"
+                                f"\n⬆️  [자동 복구] 안전 Z높이로 수직 상승 시작: {cur_z:.3f}m -> {RECOVER_LIFT_Z_M:.3f}m"
                             )
                             if not robot.attrl(
                                 lift_tmat, kp=40.0, attrj_kp=150.0, target_speed=0.15
@@ -914,11 +930,11 @@ def main():
                             state_entry_tick = total_ticks
 
                 # -------------------------------------------------------------
-                # 9. 충돌 복구 홈 Z 높이(cam_home_z) 상승 완료 대기 -> 홈포인트 이동 시작
+                # 10. 충돌 복구 안전 Z 높이(0.600m) 상승 완료 대기 -> 홈포인트 이동 시작
                 # -------------------------------------------------------------
                 elif state == State.RECOVER_LIFT:
                     cur_z = float(robot.cmd_tmat[2, 3])
-                    lift_done = abs(cur_z - cam_home_z) <= 0.01
+                    lift_done = abs(cur_z - RECOVER_LIFT_Z_M) <= 0.01
                     lift_timeout = (
                         time.monotonic() - recover_lift_start
                     ) >= RECOVER_LIFT_TIMEOUT_SEC
@@ -931,7 +947,7 @@ def main():
                             )
                         else:
                             print(
-                                f"\n⬆️  [자동 복구] 홈 Z높이 도달 (Z={cur_z:.3f}m) -> 홈포인트로 이동 시작"
+                                f"\n⬆️  [자동 복구] 안전 Z높이 도달 (Z={cur_z:.3f}m) -> 홈포인트로 이동 시작"
                             )
                         robot.stop()
                         if not robot.trapj(HOME_JOINT_DEG.copy()):
@@ -943,7 +959,7 @@ def main():
                         state_entry_tick = total_ticks
 
                 # -------------------------------------------------------------
-                # 10. 충돌 복구 홈포인트 도달 대기 -> 안전 설정 재활성화
+                # 11. 충돌 복구 홈포인트 도달 대기 -> 안전 설정 재활성화
                 # -------------------------------------------------------------
                 elif state == State.RECOVER_HOME:
                     if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
@@ -1009,9 +1025,10 @@ def main():
                         "FOLLOW_CAM",
                         "PICK_SUCTION",
                         "LIFTING",
-                        "PLACE_APPR",
+                        "PLACE_VIA1",
+                        "PLACE_VIA2",
                         "PLACE_DROP",
-                        "RETRACT_APPR",
+                        "RETRACT_VIA2",
                         "RETURNING",
                         "RECOVER_WAIT",
                         "RECOVER_LIFT",
