@@ -63,10 +63,7 @@ HOME_JOINT_DEG = np.array(
     [52.14, -129.7, -41.91, -121.63, 116.92, -43.49], dtype=np.float64
 )
 
-# 피킹 후 경유 포인트 (1번 -> 2번 -> 배치 위치, 복귀 시: 배치 위치 -> 2번 -> 홈)
-PLACE_VIA1_DEG = np.array(
-    [-52.01, -97.2, -86.05, -86.74, 90.0, -62.8], dtype=np.float64
-)
+# 피킹 후 경유 포인트 (2번 -> 배치 위치, 복귀 시: 배치 위치 -> 2번 -> 홈)
 PLACE_VIA2_DEG = np.array(
     [-77.45, -91.54, -92.29, -86.16, 90.0, -88.24], dtype=np.float64
 )
@@ -139,14 +136,13 @@ class State(IntEnum):
     FOLLOW_WITH_CAMERA = 1  # 1. 카메라 TCP로 타깃 추종 및 속도 추정
     PICK_WITH_SUCTION = 2   # 2. 석션 전환 후 실시간 추종 하강 & Z 도달 후 1.0초 추종 흡착
     LIFT_AFTER_PICK = 3     # 3. 실시간 추종(trackl) 유지하며 Z축 수직 상승
-    PLACE_VIA_1 = 4         # 4. 피킹 후 1번 경유 포인트(PLACE_VIA1_DEG) 이동
-    PLACE_VIA_2 = 5         # 5. 피킹 후 2번 경유 포인트(PLACE_VIA2_DEG) 이동
-    PLACE_DROP = 6          # 6. 현재 순서의 엔드포인트(PLACE_DROP_LIST[idx]) 이동 후 석션 OFF
-    RETRACT_VIA_2 = 7       # 7. 배치 후 2번 경유 포인트(PLACE_VIA2_DEG)로 후퇴
-    RETURNING_HOME = 8      # 8. 2번 경유 포인트 도달 후 홈 포인트 복귀
-    RECOVER_WAIT = 9        # 9. 충돌/안전 위반 감지 후 안정화 대기 -> 락 해제
-    RECOVER_LIFT = 10       # 10. 충돌 복구: 안전 Z 높이(600mm = 0.600m)까지 수직 상승
-    RECOVER_HOME = 11       # 11. 충돌 복구: 홈 포인트 이동 완료 대기 -> 안전 설정 재활성화
+    PLACE_VIA_2 = 4         # 4. 피킹 후 2번 경유 포인트(PLACE_VIA2_DEG) 이동
+    PLACE_DROP = 5          # 5. 현재 순서의 엔드포인트(PLACE_DROP_LIST[idx]) 이동 후 석션 OFF
+    RETRACT_VIA_2 = 6       # 6. 배치 후 2번 경유 포인트(PLACE_VIA2_DEG)로 후퇴
+    RETURNING_HOME = 7      # 7. 2번 경유 포인트 도달 후 홈 포인트 복귀
+    RECOVER_WAIT = 8        # 8. 충돌/안전 위반 감지 후 안정화 대기 -> 락 해제
+    RECOVER_LIFT = 9        # 9. 충돌 복구: 안전 Z 높이(600mm = 0.600m)까지 수직 상승
+    RECOVER_HOME = 10       # 10. 충돌 복구: 홈 포인트 이동 완료 대기 -> 안전 설정 재활성화
 
 
 class SystemState(IntEnum):
@@ -163,7 +159,6 @@ STATE_TO_SYSTEM_SHM = {
     State.FOLLOW_WITH_CAMERA: SystemState.SERVOING,
     State.PICK_WITH_SUCTION: SystemState.PICKING,
     State.LIFT_AFTER_PICK: SystemState.PICKING,
-    State.PLACE_VIA_1: SystemState.PLACING,
     State.PLACE_VIA_2: SystemState.PLACING,
     State.PLACE_DROP: SystemState.PLACING,
     State.RETRACT_VIA_2: SystemState.PLACING,
@@ -768,7 +763,7 @@ def main():
                         state = State.LIFT_AFTER_PICK
 
                 # -------------------------------------------------------------
-                # 3. 실시간 추종 유지하며 Z축 수직 상승 (trackl) -> 1번 경유 포인트 이동
+                # 3. 실시간 추종 유지하며 Z축 수직 상승 (trackl) -> 2번 경유 포인트 이동
                 # -------------------------------------------------------------
                 elif state == State.LIFT_AFTER_PICK:
                     target_tmat[:3, :3] = r_downward
@@ -793,29 +788,15 @@ def main():
                     cur_tcp_xyz = robot.cmd_tmat[:3, 3]
                     if abs(cur_tcp_xyz[2] - lift_z) <= z_reach_tol:
                         robot.stop()
-                        robot.trapj(PLACE_VIA1_DEG.copy())
-                        state = State.PLACE_VIA_1
-                        state_entry_tick = total_ticks
-                        print(
-                            "\n⬆️ [Step 4] 상승 완료 -> 1번 경유 포인트(PLACE_VIA1_DEG)로 이동 시작"
-                        )
-
-                # -------------------------------------------------------------
-                # 4. 1번 경유 포인트 도달 (trapj) -> 2번 경유 포인트로 이동
-                # -------------------------------------------------------------
-                elif state == State.PLACE_VIA_1:
-                    if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
-                        q_th=0.3, v_th=0.5
-                    ):
                         robot.trapj(PLACE_VIA2_DEG.copy())
                         state = State.PLACE_VIA_2
                         state_entry_tick = total_ticks
                         print(
-                            "\n➡️ [Step 5] 1번 경유 도달 -> 2번 경유 포인트(PLACE_VIA2_DEG)로 이동 시작"
+                            "\n⬆️ [Step 4] 상승 완료 -> 2번 경유 포인트(PLACE_VIA2_DEG)로 이동 시작"
                         )
 
                 # -------------------------------------------------------------
-                # 5. 2번 경유 포인트 도달 (trapj) -> 현재 순서(place_idx)의 엔드포인트로 이동
+                # 4. 2번 경유 포인트 도달 (trapj) -> 현재 순서(place_idx)의 엔드포인트로 이동
                 # -------------------------------------------------------------
                 elif state == State.PLACE_VIA_2:
                     if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
@@ -827,11 +808,11 @@ def main():
                         state_entry_tick = total_ticks
                         drop_off_time = None
                         print(
-                            f"\n📍 [Step 6] 2번 경유 도달 -> {place_idx + 1}번/{num_place_targets}번 놓는 곳으로 하강 시작"
+                            f"\n📍 [Step 5] 2번 경유 도달 -> {place_idx + 1}번/{num_place_targets}번 놓는 곳으로 하강 시작"
                         )
 
                 # -------------------------------------------------------------
-                # 6. 엔드포인트 도달 -> 석션 OFF -> 2번 경유 포인트로 후퇴
+                # 5. 엔드포인트 도달 -> 석션 OFF -> 2번 경유 포인트로 후퇴
                 # -------------------------------------------------------------
                 elif state == State.PLACE_DROP:
                     if drop_off_time is None:
@@ -848,11 +829,11 @@ def main():
                         state = State.RETRACT_VIA_2
                         state_entry_tick = total_ticks
                         print(
-                            f"\n📥 [Step 7] {completed_slot}번 놓는 곳 배치 완료 (석션 OFF) -> 2번 경유 포인트로 복귀 시작 (다음 목표: {place_idx + 1}번)"
+                            f"\n📥 [Step 6] {completed_slot}번 놓는 곳 배치 완료 (석션 OFF) -> 2번 경유 포인트로 복귀 시작 (다음 목표: {place_idx + 1}번)"
                         )
 
                 # -------------------------------------------------------------
-                # 7. 2번 경유 포인트 복귀 완료 (trapj) -> 홈 포인트로 이동
+                # 6. 2번 경유 포인트 복귀 완료 (trapj) -> 홈 포인트로 이동
                 # -------------------------------------------------------------
                 elif state == State.RETRACT_VIA_2:
                     if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
@@ -863,7 +844,7 @@ def main():
                         state = State.RETURNING_HOME
                         state_entry_tick = total_ticks
                         print(
-                            "\n🏠 [Step 8] 2번 경유 복귀 완료 -> 홈 포인트로 이동 시작"
+                            "\n🏠 [Step 7] 2번 경유 복귀 완료 -> 홈 포인트로 이동 시작"
                         )
 
                 # -------------------------------------------------------------
@@ -1025,7 +1006,6 @@ def main():
                         "FOLLOW_CAM",
                         "PICK_SUCTION",
                         "LIFTING",
-                        "PLACE_VIA1",
                         "PLACE_VIA2",
                         "PLACE_DROP",
                         "RETRACT_VIA2",
