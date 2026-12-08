@@ -365,12 +365,14 @@ def save_log_to_csv(data_buffer: list, prefix: str = "robot_tracking_log"):
         return None
 
 
-def parse_raw_detection(frame):
-    """[수정 2] 작업 영역 및 수치 유효성만 확인하고 점프 필터링은 C++ 내부 필터에 일임"""
-    if not frame.status or frame.count <= 0:
-        return False, None, 0.0
+def parse_track_object(obj):
+    """SystemShm.track().read() 결과(ObjectPose)에서 작업 영역 및 수치 유효성을 확인합니다."""
+    if obj is None or not obj.valid:
+        return False, None, 0.0, -1
 
-    raw_ts = frame.timestamp
+    raw_ts = (
+        obj.timestamp_image if obj.timestamp_image > 0 else obj.timestamp_detected
+    )
     if raw_ts > 1e16:
         ts_sec = raw_ts / 1e9
     elif raw_ts > 1e11:
@@ -380,31 +382,34 @@ def parse_raw_detection(frame):
     else:
         ts_sec = float(raw_ts)
 
-    best_idx = int(np.argmax(frame.objects["score"]))
-    best_tf = frame.objects[best_idx]["TF"]
-    cand_x = float(best_tf[0, 3])
-    cand_y = float(best_tf[1, 3])
+    pose = np.asarray(obj.pose, dtype=np.float64)
+    if pose.shape != (4, 4):
+        return False, None, 0.0, -1
+
+    cand_x = float(pose[0, 3])
+    cand_y = float(pose[1, 3])
 
     if not np.isfinite(cand_x) or not np.isfinite(cand_y):
-        return False, None, 0.0
+        return False, None, 0.0, -1
     if np.hypot(cand_x, cand_y) < 0.15:
-        return False, None, 0.0
+        return False, None, 0.0, -1
 
     if not (WORKSPACE_X_LIMITS[0] <= cand_x <= WORKSPACE_X_LIMITS[1]):
-        return False, None, 0.0
+        return False, None, 0.0, -1
     if not (WORKSPACE_Y_LIMITS[0] <= cand_y <= WORKSPACE_Y_LIMITS[1]):
-        return False, None, 0.0
+        return False, None, 0.0, -1
 
-    return True, (cand_x, cand_y), ts_sec
+    return True, (cand_x, cand_y), ts_sec, int(obj.sequence_id)
 
 
 def main():
     # config_rpc.ini의 상대경로(./log, ./kinematics)가 항상 rt_py 기준으로 동작하도록 작업 디렉터리 고정
     os.chdir(_RT_PY_DIR)
 
-    # 1. SystemShm 연결 (실시간 로봇 상태 공유)
+    # 1. SystemShm 연결 (실시간 로봇 상태 공유 + 타깃 트랙 수신)
     sys_shm = None
     sys_state_writer = None
+    sys_track_reader = None
     try:
         sys_shm = SystemShm(
             shm_name=SYSTEM_SHM_NAME,
@@ -413,9 +418,12 @@ def main():
             timeout_ms=SYSTEM_SHM_TIMEOUT_MS,
         )
         sys_state_writer = sys_shm.state()
-        print(f"🔗 [SystemShm 연결 완료] '{SYSTEM_SHM_NAME}' 상태 공유 활성화.")
+        sys_track_reader = sys_shm.track()
+        print(
+            f"🔗 [SystemShm 연결 완료] '{SYSTEM_SHM_NAME}' 상태 공유 및 트랙 타깃 수신 활성화."
+        )
     except Exception as e:
-        print(f"⚠️ [SystemShm 연결 실패 - 상태 공유 비활성화]: {e}")
+        print(f"⚠️ [SystemShm 연결 실패 - 상태 공유/트랙 수신 비활성화]: {e}")
     sys_state_pub = SystemStatePublisher(sys_state_writer)
 
     # 2. 로봇 실시간 연결
@@ -657,8 +665,12 @@ def main():
                 # 현재 FSM 상태에 맞춰 SystemShm 상태 코드 동기화
                 sys_state_pub.write_for_state(state)
 
-                # TODO: 외부 비전/인식 모듈에서 타깃 좌표 수신 시 아래 값 갱신
-                is_valid, xy_pos, det_ts, seq_id = False, None, 0.0, last_seq_id
+                # SystemShm track()에서 실시간 타깃 포즈 수신
+                if sys_track_reader is not None:
+                    track_obj = sys_track_reader.read()
+                    is_valid, xy_pos, det_ts, seq_id = parse_track_object(track_obj)
+                else:
+                    is_valid, xy_pos, det_ts, seq_id = False, None, 0.0, last_seq_id
 
                 if is_valid and xy_pos is not None and seq_id != last_seq_id:
                     cand_x, cand_y = xy_pos
