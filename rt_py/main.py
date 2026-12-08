@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import atexit
+from collections import deque
 import csv
 from datetime import datetime
 from enum import IntEnum
@@ -52,6 +53,14 @@ SYSTEM_SHM_TIMEOUT_MS = 5000
 COLLISION_SENSITIVITY: Optional[float] = 50.0  # 충돌 민감도 1~100% (1%=200N ~ 100%=20N, None이면 기존 설정 유지)
 RECOVERY_DELAY_SEC = 1.00                      # 충돌 정지 후 락 해제 전 안정화 대기 시간 (초)
 RECOVERABLE_GROUPS = {"COLLISION_DETECTED", "SAFETY_VIOLATED"}
+
+# 피킹 중 충돌 시 이전 5초 관절 각도 역주행 복구 설정
+COLLISION_HISTORY_SEC = 5.0          # 기억할 이전 관절 각도 구간 (초)
+COLLISION_HISTORY_SAMPLE_SEC = 0.05  # 관절 각도 샘플링 주기 (초)
+COLLISION_BACKTRACK_MIN_DEG = 1.5    # 역주행 웨이포인트 간 최소 관절 거리 (deg)
+COLLISION_BACKTRACK_VEL_DEG = 25.0   # 역주행 최대 관절 속도 (deg/s)
+COLLISION_BACKTRACK_ACC_DEG = 50.0   # 역주행 최대 관절 가속도 (deg/s^2)
+COLLISION_BACKTRACK_TIMEOUT_SEC = 10.0  # 역주행 최대 대기 시간 (초)
 
 # 석션 디지털 출력 포트 번호
 SUCTION_PINS = [3, 4, 5, 6]
@@ -141,7 +150,7 @@ class State(IntEnum):
     RETRACT_APPROACH = 6  # 6. 배치 후 고정 어프로치(PLACE_APPROACH_DEG)로 후퇴
     RETURNING_HOME = 7  # 7. 홈 포인트 복귀
     RECOVER_WAIT = 8  # 8. 충돌/안전 위반 감지 후 안정화 대기 -> 락 해제
-    RECOVER_LIFT = 9  # 9. 작업 중 충돌 복구: 기존 홈 높이(cam_home_z)까지 Z축 수직 상승
+    RECOVER_BACKTRACK = 9  # 9. 피킹/작업 중 충돌 복구: 이전 ~5초 관절 각도 역주행
     RECOVER_HOME = 10  # 10. 충돌 복구: 홈 포인트 이동 완료 대기 -> 안전 설정 재활성화
 
 
@@ -164,7 +173,7 @@ STATE_TO_SYSTEM_SHM = {
     State.RETRACT_APPROACH: SystemState.PLACING,
     State.RETURNING_HOME: SystemState.PLACING,
     State.RECOVER_WAIT: SystemState.ERROR,
-    State.RECOVER_LIFT: SystemState.ERROR,
+    State.RECOVER_BACKTRACK: SystemState.ERROR,
     State.RECOVER_HOME: SystemState.ERROR,
 }
 
@@ -211,6 +220,35 @@ def check_robot_alarm(robot: Robot) -> str:
         if grp_name in RECOVERABLE_GROUPS or alarm.level >= 3:
             return "COLLISION"
     return "NONE"
+
+
+def build_backtrack_waypoints(
+    history_snapshot: list, cur_q: np.ndarray
+) -> list:
+    """충돌 전 약 5초 동안 기록된 관절 각도를 역순(playj 웨이포인트)으로 구성합니다."""
+    if not history_snapshot:
+        return []
+
+    selected = []
+    ref_q = cur_q.copy()
+
+    for _ts, q in reversed(history_snapshot):
+        if np.linalg.norm(q - ref_q) >= COLLISION_BACKTRACK_MIN_DEG:
+            selected.append(q.copy())
+            ref_q = q
+
+    oldest_q = history_snapshot[0][1]
+    if not selected:
+        if np.linalg.norm(oldest_q - cur_q) >= 0.5:
+            selected.append(oldest_q.copy())
+    elif np.linalg.norm(oldest_q - selected[-1]) >= 0.5:
+        selected.append(oldest_q.copy())
+
+    waypoints = []
+    last_idx = len(selected) - 1
+    for i, q in enumerate(selected):
+        waypoints.append({"q": q, "attrl": 0.00 if i == last_idx else 0.06})
+    return waypoints
 
 
 def set_camera_tool(robot: Robot):
@@ -289,12 +327,16 @@ def move_to_home_sync(
                     alarm_status = check_robot_alarm(robot)
                     if alarm_status == "ESTOP":
                         robot.stop()
+                        set_conveyor_do(robot, False)
+                        set_suction(robot, False)
                         if sys_state_pub is not None:
                             sys_state_pub.write(SystemState.ERROR)
                         print("\n🛑 [초기 홈 이동] 비상정지 버튼 눌림 — SW 복구 불가 (종료)")
                         return False
                     elif alarm_status == "COLLISION":
                         robot.stop()
+                        set_conveyor_do(robot, False)
+                        set_suction(robot, False)
                         if sys_state_pub is not None:
                             sys_state_pub.write(SystemState.ERROR)
                         print(
@@ -522,9 +564,13 @@ def main():
         drop_off_time = None
         state_entry_tick = 0
         recover_wait_start = 0.0
-        recover_lift_start = 0.0
-        recover_lift_timeout_sec = 5.0
+        recover_backtrack_start = 0.0
+        recover_need_backtrack = False
+        recover_history_snapshot = []
         recovery_count = 0
+
+        joint_history = deque()
+        last_history_sample_t = 0.0
 
         state = State.IDLE
         sys_state_pub.write_for_state(state)
@@ -579,6 +625,12 @@ def main():
                     suction_on_time = None
                     drop_off_time = None
                     is_saved = False
+                    joint_history.clear()
+                    cur_q_init = robot.actual_angles
+                    if cur_q_init is not None:
+                        now_init = time.monotonic()
+                        joint_history.append((now_init, cur_q_init.copy()))
+                        last_history_sample_t = now_init
 
                     print(
                         f"\n🚀 [Step 1] 카메라 TCP로 참외 추종 시작 (다음 배치 목표: {place_idx + 1}번/{num_place_targets}번)"
@@ -623,9 +675,20 @@ def main():
                 # hcr_robot.hpp 실시간 알람/충돌 상태 감시
                 if state not in (
                     State.RECOVER_WAIT,
-                    State.RECOVER_LIFT,
+                    State.RECOVER_BACKTRACK,
                     State.RECOVER_HOME,
                 ):
+                    # 충돌 시 이전 5초 역주행을 위해 관절 각도 히스토리 기록
+                    now_mono = time.monotonic()
+                    if (now_mono - last_history_sample_t) >= COLLISION_HISTORY_SAMPLE_SEC:
+                        joint_history.append((now_mono, act_q.copy()))
+                        last_history_sample_t = now_mono
+                        while (
+                            joint_history
+                            and (now_mono - joint_history[0][0]) > COLLISION_HISTORY_SEC
+                        ):
+                            joint_history.popleft()
+
                     alarm_status = check_robot_alarm(robot)
                     if alarm_status == "ESTOP":
                         robot.stop()
@@ -642,11 +705,25 @@ def main():
                         set_camera_tool(robot)
                         recovery_count += 1
                         recover_wait_start = time.monotonic()
+                        # 시퀀스 마무리 홈 복귀(RETURNING_HOME) 또는 IDLE에서는 바로 홈 복귀,
+                        # 그 외 피킹/배치 진행 중 충돌 시에는 이전 ~5초 관절 각도 역주행 후 홈 복귀
+                        recover_need_backtrack = state not in (
+                            State.IDLE,
+                            State.RETURNING_HOME,
+                        )
+                        recover_history_snapshot = (
+                            list(joint_history) if recover_need_backtrack else []
+                        )
                         state = State.RECOVER_WAIT
                         state_entry_tick = total_ticks
                         sys_state_pub.write(SystemState.ERROR)
+                        mode_str = (
+                            f"이전 {COLLISION_HISTORY_SEC:.0f}초 경로 역주행 후 홈 복귀"
+                            if recover_need_backtrack
+                            else "홈포인트 직접 복귀"
+                        )
                         print(
-                            f"\n🚨 충돌/안전 정지 감지! 자동 복구 #{recovery_count} 준비 ({RECOVERY_DELAY_SEC:.1f}s 안정화 대기)..."
+                            f"\n🚨 충돌/안전 정지 감지! 자동 복구 #{recovery_count} 준비 ({RECOVERY_DELAY_SEC:.1f}s 대기 -> {mode_str})..."
                         )
                         continue
 
@@ -852,13 +929,13 @@ def main():
                             is_saved = True
 
                 # -------------------------------------------------------------
-                # 8. 충돌 후 안정화 대기 -> 소프트웨어 락 해제 -> 안전 높이(cam_home_z) 상승 또는 홈 이동
+                # 8. 충돌 후 안정화 대기 -> 소프트웨어 락 해제 -> (피킹 중 충돌이면 이전 5초 역주행, 아니면 바로 홈)
                 # -------------------------------------------------------------
                 elif state == State.RECOVER_WAIT:
                     if (time.monotonic() - recover_wait_start) >= RECOVERY_DELAY_SEC:
                         drain_alarms(robot)
                         print(
-                            "\n🛠️  [자동 복구] 안전 설정 OFF → Servo ON → 안전 높이 상승 확인"
+                            "\n🛠️  [자동 복구] 안전 설정 OFF → Servo ON → 복구 이동 준비"
                         )
                         if not robot.begin_safety_recovery(use_direct_teaching=False):
                             print("❌ 소프트웨어 락 해제 실패 — 안전을 위해 종료합니다.")
@@ -867,28 +944,42 @@ def main():
                             break
                         in_recovery = True
 
-                        cur_tmat = robot.cmd_tmat.copy()
-                        cur_z = float(cur_tmat[2, 3])
-                        if cur_z < (cam_home_z - 0.01):
-                            lift_tmat = cur_tmat.copy()
-                            lift_tmat[2, 3] = cam_home_z
+                        backtrack_wps = (
+                            build_backtrack_waypoints(recover_history_snapshot, act_q)
+                            if recover_need_backtrack
+                            else []
+                        )
+
+                        if backtrack_wps:
                             print(
-                                f"\n⬆️  [자동 복구] 2차 충돌 방지 Z축 상승 시작: {cur_z:.3f}m -> {cam_home_z:.3f}m"
+                                f"\n⏪ [자동 복구] 이전 {COLLISION_HISTORY_SEC:.0f}초 관절 각도 역주행 시작 (웨이포인트 {len(backtrack_wps)}개)"
                             )
-                            if not robot.attrl(
-                                lift_tmat, kp=40.0, attrj_kp=150.0, target_speed=0.15
-                            ):
-                                print("❌ 복구 Z축 상승 attrl 명령 전송 실패")
+                            if len(backtrack_wps) >= 2:
+                                peak_vels = np.full(
+                                    6, COLLISION_BACKTRACK_VEL_DEG, dtype=np.float64
+                                )
+                                peak_accs = np.full(
+                                    6, COLLISION_BACKTRACK_ACC_DEG, dtype=np.float64
+                                )
+                                move_ok = robot.playj(
+                                    backtrack_wps,
+                                    peak_vels=peak_vels,
+                                    peak_accs=peak_accs,
+                                    p_gain=5.0,
+                                )
+                            else:
+                                move_ok = robot.trapj(backtrack_wps[0]["q"].copy())
+
+                            if not move_ok:
+                                print("❌ 복구 역주행 명령 전송 실패")
                                 sys_state_pub.write(SystemState.ERROR)
                                 ended_with_error = True
                                 break
-                            recover_lift_start = time.monotonic()
-                            state = State.RECOVER_LIFT
+                            recover_backtrack_start = time.monotonic()
+                            state = State.RECOVER_BACKTRACK
                             state_entry_tick = total_ticks
                         else:
-                            print(
-                                f"\n🏠 [자동 복구] 현재 높이({cur_z:.3f}m) 충분 -> 홈포인트로 이동 시작"
-                            )
+                            print("\n🏠 [자동 복구] 홈포인트로 직접 복귀 이동 시작")
                             if not robot.trapj(HOME_JOINT_DEG.copy()):
                                 print("❌ 홈 복귀 TrapJ 명령 전송 실패")
                                 sys_state_pub.write(SystemState.ERROR)
@@ -898,24 +989,23 @@ def main():
                             state_entry_tick = total_ticks
 
                 # -------------------------------------------------------------
-                # 9. 충돌 복구 Z축 안전 높이(cam_home_z) 상승 대기 -> 홈포인트 이동 시작
+                # 9. 충돌 복구 이전 5초 각도 역주행 완료 대기 -> 홈포인트 이동 시작
                 # -------------------------------------------------------------
-                elif state == State.RECOVER_LIFT:
-                    cur_z = float(robot.cmd_tmat[2, 3])
-                    lift_done = abs(cur_z - cam_home_z) <= 0.01
-                    lift_timeout = (
-                        time.monotonic() - recover_lift_start
-                    ) >= recover_lift_timeout_sec
-                    if (total_ticks - state_entry_tick) > 15 and (
-                        lift_done or lift_timeout
-                    ):
-                        if lift_timeout and not lift_done:
+                elif state == State.RECOVER_BACKTRACK:
+                    backtrack_done = (
+                        total_ticks - state_entry_tick
+                    ) > 15 and robot.goal_reached(q_th=0.5, v_th=1.0)
+                    backtrack_timeout = (
+                        time.monotonic() - recover_backtrack_start
+                    ) >= COLLISION_BACKTRACK_TIMEOUT_SEC
+                    if backtrack_done or backtrack_timeout:
+                        if backtrack_timeout and not backtrack_done:
                             print(
-                                f"\n⚠️ [자동 복구] Z축 상승 타임아웃 (현재 Z={cur_z:.3f}m) -> 홈포인트 이동 전환"
+                                "\n⚠️ [자동 복구] 역주행 타임아웃 -> 홈포인트 이동 전환"
                             )
                         else:
                             print(
-                                f"\n⬆️  [자동 복구] 안전 높이 도달 (Z={cur_z:.3f}m) -> 홈포인트로 이동 시작"
+                                "\n⏪ [자동 복구] 이전 5초 경로 역주행 완료 -> 홈포인트로 이동 시작"
                             )
                         robot.stop()
                         if not robot.trapj(HOME_JOINT_DEG.copy()):
@@ -945,6 +1035,8 @@ def main():
                             break
                         in_recovery = False
                         drain_alarms(robot)
+                        joint_history.clear()
+                        recover_history_snapshot = []
                         state = State.IDLE
                         sys_state_pub.write_for_state(state)
                         print(
@@ -998,7 +1090,7 @@ def main():
                         "RETRACT_APPR",
                         "RETURNING",
                         "RECOVER_WAIT",
-                        "RECOVER_LIFT",
+                        "RECOVER_BACK",
                         "RECOVER_HOME",
                     ]
                     cur_tcp = robot.cmd_tmat[:3, 3]
