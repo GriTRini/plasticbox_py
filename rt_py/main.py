@@ -47,6 +47,12 @@ CONVEYOR_POWER = 2
 SYSTEM_SHM_NAME = "system_shm"
 SYSTEM_SHM_CLIENT_NAME = "StateProducer"
 SYSTEM_SHM_TIMEOUT_MS = 5000
+TARGET_RX_TIMEOUT_SEC = 0.5  # 이 시간(초) 이내에 새 sequence_id가 수신되어야 타깃 수신 중으로 판단
+
+# 기본 수직 하방(-Z) 회전 행렬 (C++ R_downward 기준)
+R_DOWNWARD = np.array(
+    [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64
+)
 
 # 충돌 감지 및 자동 복구 설정
 COLLISION_SENSITIVITY: Optional[float] = 50.0  # 충돌 민감도 1~100% (1%=200N ~ 100%=20N, None이면 기존 설정 유지)
@@ -364,10 +370,47 @@ def save_log_to_csv(data_buffer: list, prefix: str = "robot_tracking_log"):
         return None
 
 
+def extract_target_rotation(rot_3x3: np.ndarray) -> np.ndarray:
+    """
+    공유 메모리 4x4 pose의 3x3 회전 행렬을 검증·정규직교화하여
+    TCP 수직 하방(-Z) 기준 헤딩 회전이 적용된 3x3 회전 행렬을 반환합니다.
+    - 이미 하방(-Z) 기준 회전(R[2,2] < -0.5)이면 그대로 사용
+    - 물체 좌표계(+Z 상방, R[2,2] > 0.5)이면 R @ R_DOWNWARD로 하방 정렬 + 헤딩 유지
+    - 그 외 비정상/미초기화 행렬은 R_DOWNWARD로 안전 폴백
+    """
+    R = np.asarray(rot_3x3, dtype=np.float64)
+    if R.shape != (3, 3) or not np.all(np.isfinite(R)):
+        return R_DOWNWARD.copy()
+
+    det = float(np.linalg.det(R))
+    if det < 0.5 or det > 1.5:
+        return R_DOWNWARD.copy()
+    if float(np.linalg.norm(R.T @ R - np.eye(3))) > 0.25:
+        return R_DOWNWARD.copy()
+
+    # SVD로 수치 오차 제거 (정규직교 SO(3) 보정)
+    U, _, Vt = np.linalg.svd(R)
+    R_clean = U @ Vt
+    if np.linalg.det(R_clean) < 0.0:
+        U[:, -1] *= -1.0
+        R_clean = U @ Vt
+
+    if R_clean[2, 2] < -0.5:
+        return R_clean
+    if R_clean[2, 2] > 0.5:
+        return R_clean @ R_DOWNWARD
+
+    # Z축이 수평에 가까운 특수 자세는 헤딩(Yaw)만 추출해 안전하게 하방 정렬
+    yaw = float(np.arctan2(R_clean[1, 0], R_clean[0, 0]))
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return rz @ R_DOWNWARD
+
+
 def parse_track_object(obj):
-    """SystemShm.track().read() 결과(ObjectPose)에서 작업 영역 및 수치 유효성을 확인합니다."""
+    """SystemShm.track().read() 결과(ObjectPose)에서 위치(XYZ), 3x3 회전 및 유효성을 확인합니다."""
     if obj is None or not obj.valid:
-        return False, None, 0.0, -1
+        return False, None, None, 0.0, -1
 
     raw_ts = (
         obj.timestamp_image if obj.timestamp_image > 0 else obj.timestamp_detected
@@ -383,22 +426,24 @@ def parse_track_object(obj):
 
     pose = np.asarray(obj.pose, dtype=np.float64)
     if pose.shape != (4, 4):
-        return False, None, 0.0, -1
+        return False, None, None, 0.0, -1
 
     cand_x = float(pose[0, 3])
     cand_y = float(pose[1, 3])
+    cand_z = float(pose[2, 3])
 
     if not np.isfinite(cand_x) or not np.isfinite(cand_y):
-        return False, None, 0.0, -1
+        return False, None, None, 0.0, -1
     if np.hypot(cand_x, cand_y) < 0.15:
-        return False, None, 0.0, -1
+        return False, None, None, 0.0, -1
 
     if not (WORKSPACE_X_LIMITS[0] <= cand_x <= WORKSPACE_X_LIMITS[1]):
-        return False, None, 0.0, -1
+        return False, None, None, 0.0, -1
     if not (WORKSPACE_Y_LIMITS[0] <= cand_y <= WORKSPACE_Y_LIMITS[1]):
-        return False, None, 0.0, -1
+        return False, None, None, 0.0, -1
 
-    return True, (cand_x, cand_y), ts_sec, int(obj.sequence_id)
+    cand_rot = extract_target_rotation(pose[:3, :3])
+    return True, (cand_x, cand_y, cand_z), cand_rot, ts_sec, int(obj.sequence_id)
 
 
 def main():
@@ -430,8 +475,15 @@ def main():
 
     # C++(HcrRobot) 생성자가 등록한 SIGINT/SIGTERM 핸들러를 Python 핸들러로 재등록하여
     # Ctrl+C / kill(SIGTERM) / SIGHUP 강제종료 시에도 finally의 stop_flange_udp()가 반드시 실행되도록 보장
+    shutting_down = False
+
     def _handle_termination_signal(signum, _frame):
+        nonlocal shutting_down
         sig_name = signal.Signals(signum).name
+        if shutting_down:
+            # 이미 finally 정리(servo_off / disconnect_rt 등) 중이면 추가 KeyboardInterrupt를 발생시키지 않음
+            return
+        shutting_down = True
         print(f"\n\n🛑 [{sig_name}] 종료 신호 감지 -> UDP/로봇 안전 정리 시작")
         raise KeyboardInterrupt(sig_name)
 
@@ -540,10 +592,7 @@ def main():
         sys_state_pub.write_for_state(state)
         current_time = 0.0
 
-        # C++ R_downward 회전 행렬
-        r_downward = np.array(
-            [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64
-        )
+        r_downward = R_DOWNWARD.copy()
 
         cam_home_z = float(robot.cmd_tmat[2, 3])
         print(f" -> 홈 도달 완료. 카메라 Z 높이: {cam_home_z:.4f} m")
@@ -554,9 +603,13 @@ def main():
 
         tracked_x = float(robot.cmd_tmat[0, 3])
         tracked_y = float(robot.cmd_tmat[1, 3])
+        tracked_z = cam_home_z
+        tracked_rot = r_downward.copy()
         capture_ts = time.time()
         last_seq_id = -1
         has_detected_ever = False
+        last_target_rx_time: Optional[float] = None
+        prev_target_receiving = False
 
         total_ticks = 0
         last_act_q = None
@@ -564,7 +617,7 @@ def main():
         print("\n" + "=" * 80)
         print("🎮 조작 안내:")
         print(
-            f"  [SPACE] : 트래킹 시작 -> 흡착 -> 경유1 -> 경유2 -> {num_place_targets}개 엔드포인트 순차 배치 -> 경유2 -> 홈 복귀"
+            f"  [SPACE] : 트래킹 시작 -> 흡착 -> 경유2 -> {num_place_targets}개 엔드포인트 순차 배치 -> 경유2 -> 홈 복귀"
         )
         print("  [R]     : 배치 목표 번호를 1번(1/6)으로 초기화")
         print("  [C]     : 비상 정지 -> 컨베이어/석션 정지 -> 홈 복귀 (CSV 자동 저장)")
@@ -576,24 +629,41 @@ def main():
             if is_key_pressed():
                 key = sys.stdin.read(1)
 
-                if key == " " and state == State.IDLE:
-                    set_camera_tool(robot)
-                    set_suction(robot, False)
-                    set_conveyor_do(robot, True)
-
-                    cam_home_z = float(robot.cmd_tmat[2, 3])
-                    target_tmat[:3, :3] = r_downward
-                    target_tmat[2, 3] = cam_home_z
-                    has_detected_ever = False
-                    last_seq_id = -1
-                    suction_on_time = None
-                    drop_off_time = None
-                    is_saved = False
-
-                    print(
-                        f"\n🚀 [Step 1] 카메라 TCP로 참외 추종 시작 (다음 배치 목표: {place_idx + 1}번/{num_place_targets}번)"
+                if key == " ":
+                    # RETURNING_HOME에서 이미 홈 근처에 정지해 있는 경우에도 바로 재시작 가능하도록 보정
+                    cur_q_chk = robot.actual_angles
+                    near_home = (
+                        cur_q_chk is not None
+                        and float(np.linalg.norm(cur_q_chk - HOME_JOINT_DEG)) < 2.0
                     )
-                    state = State.FOLLOW_WITH_CAMERA
+                    if state == State.IDLE or (
+                        state == State.RETURNING_HOME and near_home
+                    ):
+                        robot.stop()
+                        set_camera_tool(robot)
+                        set_suction(robot, False)
+                        set_conveyor_do(robot, True)
+
+                        cam_home_z = float(robot.cmd_tmat[2, 3])
+                        tracked_rot = r_downward.copy()
+                        target_tmat[:3, :3] = tracked_rot
+                        target_tmat[2, 3] = cam_home_z
+                        has_detected_ever = False
+                        last_seq_id = -1
+                        last_target_rx_time = None
+                        prev_target_receiving = False
+                        suction_on_time = None
+                        drop_off_time = None
+                        is_saved = False
+
+                        print(
+                            f"\n🚀 [Step 1] 카메라 TCP로 참외 추종 시작 (다음 배치 목표: {place_idx + 1}번/{num_place_targets}번)"
+                        )
+                        state = State.FOLLOW_WITH_CAMERA
+                    else:
+                        print(
+                            f"\n⚠️ [SPACE 무시] 현재 상태({state.name})가 IDLE이 아닙니다. 취소 후 홈 복귀하려면 [C]를 누르세요."
+                        )
 
                 elif key.lower() == "r":
                     place_idx = 0
@@ -663,25 +733,55 @@ def main():
                 # 현재 FSM 상태에 맞춰 SystemShm 상태 코드 동기화
                 sys_state_pub.write_for_state(state)
 
-                # SystemShm track()에서 실시간 타깃 포즈 수신
+                # SystemShm track()에서 실시간 타깃 포즈(위치 + 3x3 회전) 수신 및 수신 여부 판단
                 if sys_track_reader is not None:
                     track_obj = sys_track_reader.read()
-                    is_valid, xy_pos, det_ts, seq_id = parse_track_object(track_obj)
+                    is_valid, xyz_pos, cand_rot, det_ts, seq_id = parse_track_object(
+                        track_obj
+                    )
                 else:
-                    is_valid, xy_pos, det_ts, seq_id = False, None, 0.0, last_seq_id
+                    is_valid, xyz_pos, cand_rot, det_ts, seq_id = (
+                        False,
+                        None,
+                        None,
+                        0.0,
+                        last_seq_id,
+                    )
 
-                if is_valid and xy_pos is not None and seq_id != last_seq_id:
-                    cand_x, cand_y = xy_pos
-                    tracked_x, tracked_y = cand_x, cand_y
+                if is_valid and xyz_pos is not None and seq_id != last_seq_id:
+                    tracked_x, tracked_y, tracked_z = xyz_pos
+                    if cand_rot is not None:
+                        tracked_rot = cand_rot.copy()
                     has_detected_ever = True
                     last_seq_id = seq_id
                     capture_ts = det_ts
+                    last_target_rx_time = loop_wall_time
+
+                is_target_receiving = (
+                    last_target_rx_time is not None
+                    and (loop_wall_time - last_target_rx_time) <= TARGET_RX_TIMEOUT_SEC
+                )
+                if is_target_receiving != prev_target_receiving:
+                    prev_target_receiving = is_target_receiving
+                    if is_target_receiving:
+                        yaw_deg = float(
+                            np.rad2deg(np.arctan2(tracked_rot[1, 0], tracked_rot[0, 0]))
+                        )
+                        print(
+                            f"\n📡 [Target 수신 시작] seq={last_seq_id} | "
+                            f"XYZ=({tracked_x:.3f}, {tracked_y:.3f}, {tracked_z:.3f}) | "
+                            f"Heading={yaw_deg:+.1f}°"
+                        )
+                    else:
+                        print(
+                            f"\n⚠️ [Target 미수신] {TARGET_RX_TIMEOUT_SEC:.1f}s 이상 새 타깃 데이터 없음 (마지막 seq={last_seq_id})"
+                        )
 
                 # -------------------------------------------------------------
                 # 1. 카메라 추종 단계
                 # -------------------------------------------------------------
                 if state == State.FOLLOW_WITH_CAMERA:
-                    target_tmat[:3, :3] = r_downward
+                    target_tmat[:3, :3] = tracked_rot
                     target_tmat[0, 3] = tracked_x
                     target_tmat[1, 3] = tracked_y
                     target_tmat[2, 3] = cam_home_z
@@ -708,6 +808,7 @@ def main():
                         robot.is_tracking_velocity_ready()
                         and pos_err < 0.05
                         and has_detected_ever
+                        and is_target_receiving
                     ):
                         set_suction_tool(robot)
                         target_tmat[2, 3] = pick_z
@@ -722,7 +823,7 @@ def main():
                 # 2. 석션 실시간 추종 하강 및 Z축 도달 후 1.0초 추종 흡착 유지
                 # -------------------------------------------------------------
                 elif state == State.PICK_WITH_SUCTION:
-                    target_tmat[:3, :3] = r_downward
+                    target_tmat[:3, :3] = tracked_rot
                     target_tmat[0, 3] = tracked_x
                     target_tmat[1, 3] = tracked_y
                     target_tmat[2, 3] = pick_z
@@ -766,7 +867,7 @@ def main():
                 # 3. 실시간 추종 유지하며 Z축 수직 상승 (trackl) -> 2번 경유 포인트 이동
                 # -------------------------------------------------------------
                 elif state == State.LIFT_AFTER_PICK:
-                    target_tmat[:3, :3] = r_downward
+                    target_tmat[:3, :3] = tracked_rot
                     target_tmat[0, 3] = tracked_x
                     target_tmat[1, 3] = tracked_y
                     target_tmat[2, 3] = lift_z
@@ -800,7 +901,7 @@ def main():
                 # -------------------------------------------------------------
                 elif state == State.PLACE_VIA_2:
                     if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
-                        q_th=0.3, v_th=0.5
+                        q_th=0.5, v_th=0.8
                     ):
                         target_drop_deg = PLACE_DROP_LIST[place_idx].copy()
                         robot.trapj(target_drop_deg)
@@ -817,7 +918,7 @@ def main():
                 elif state == State.PLACE_DROP:
                     if drop_off_time is None:
                         if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
-                            q_th=0.3, v_th=0.5
+                            q_th=0.5, v_th=0.8
                         ):
                             robot.stop()
                             set_suction(robot, False)
@@ -837,7 +938,7 @@ def main():
                 # -------------------------------------------------------------
                 elif state == State.RETRACT_VIA_2:
                     if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
-                        q_th=0.3, v_th=0.5
+                        q_th=0.5, v_th=0.8
                     ):
                         set_camera_tool(robot)
                         robot.trapj(HOME_JOINT_DEG.copy())
@@ -848,12 +949,13 @@ def main():
                         )
 
                 # -------------------------------------------------------------
-                # 8. 홈 포인트 복귀 완료
+                # 7. 홈 포인트 복귀 완료
                 # -------------------------------------------------------------
                 elif state == State.RETURNING_HOME:
                     if (total_ticks - state_entry_tick) > 15 and robot.goal_reached(
-                        q_th=0.3, v_th=0.5
+                        q_th=1.0, v_th=1.0
                     ):
+                        robot.stop()
                         print(
                             f"\n✅ [사이클 완료] 홈 위치 도달 완료 (다음 배치 목표: {place_idx + 1}번/{num_place_targets}번 - SPACE로 재시작)"
                         )
@@ -1016,10 +1118,13 @@ def main():
                     ]
                     cur_tcp = robot.cmd_tmat[:3, 3]
                     tgt_p = target_tmat[:3, 3]
-                    detect_str = "DETECT" if is_valid else "BLIND "
+                    detect_str = "TGT:OK  " if is_target_receiving else "TGT:NONE"
+                    yaw_deg = float(
+                        np.rad2deg(np.arctan2(tracked_rot[1, 0], tracked_rot[0, 0]))
+                    )
                     sys.stdout.write(
                         f"\r[{state_names[int(state)]:12s}|{detect_str}|Slot:{place_idx+1}/{num_place_targets}|Recov:{recovery_count}] "
-                        f"Tgt: [{tgt_p[0]:.2f}, {tgt_p[1]:.2f}, {tgt_p[2]:.2f}] | "
+                        f"Tgt: [{tgt_p[0]:.2f}, {tgt_p[1]:.2f}, {tgt_p[2]:.2f}] Yaw:{yaw_deg:+5.1f}° | "
                         f"TCP: [{cur_tcp[0]:.2f}, {cur_tcp[1]:.2f}, {cur_tcp[2]:.2f}] | Time: {current_time:.2f}s"
                     )
                     sys.stdout.flush()
@@ -1027,6 +1132,7 @@ def main():
     except KeyboardInterrupt:
         print("\n\n🛑 [Ctrl+C / 종료 신호] 비상 정지 감지")
     finally:
+        shutting_down = True
         if old_term_settings is not None:
             try:
                 termios.tcsetattr(sys.stdin, termios.TCSAFLUSH, old_term_settings)
@@ -1071,11 +1177,20 @@ def main():
                 print(f"⚠️ Flange UDP 해제 예외: {e}")
 
         if servo_enabled:
-            robot.servo_off()
+            try:
+                robot.servo_off()
+            except Exception as e:
+                print(f"⚠️ Servo OFF 예외: {e}")
         if rt_connected:
-            robot.disconnect_rt()
+            try:
+                robot.disconnect_rt()
+            except Exception as e:
+                print(f"⚠️ RT 연결 해제 예외: {e}")
         if robot_connected:
-            robot.close_connection()
+            try:
+                robot.close_connection()
+            except Exception as e:
+                print(f"⚠️ 로봇 연결 해제 예외: {e}")
 
         if not ended_with_error:
             sys_state_pub.write(SystemState.IDLE)
