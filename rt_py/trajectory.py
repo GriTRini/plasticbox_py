@@ -99,6 +99,34 @@ class TrajGenerator(_rtb.TrajGenerator):
             task_kd, max_task_accel, max_rot_accel, auto_vertical
         )
 
+    def teleop(self,
+               throttle: float,
+               yaw: float,
+               pitch: float,
+               roll: float,
+               max_linear_speed: float = 0.25,
+               max_yaw_speed: float = 0.8,
+               heading_frame: bool = False,
+               attrj_kp: float = 150.0,
+               max_task_accel: float = 1.2,
+               max_rot_accel: float = 2.5,
+               cmd_timeout: float = 0.25) -> bool:
+        """
+        드론 Mode 2 스타일 4축(상하 Throttle, Yaw, Pitch, Roll) 실시간 TCP 직접 조종 (시뮬레이션).
+
+        Args:
+            throttle: 왼손 상하 [-1, +1] (+상승 Z / -하강 Z)
+            yaw: 왼손 좌우 [-1, +1] (+좌회전 / -우회전)
+            pitch: 오른손 상하 [-1, +1] (+전진 X / -후진 X)
+            roll: 오른손 좌우 [-1, +1] (+우측 -Y / -좌측 +Y)
+            heading_frame: False=Base 좌표계 기준, True=현재 TCP Yaw 헤딩 기준
+        """
+        return super().teleop(
+            throttle, yaw, pitch, roll,
+            max_linear_speed, max_yaw_speed, heading_frame,
+            attrj_kp, max_task_accel, max_rot_accel, cmd_timeout
+        )
+
     def align_to_floor(self, yaw_deg: float = 0.0, kp: float = 100.0) -> bool:
         return super().align_to_floor(yaw_deg, kp)
     

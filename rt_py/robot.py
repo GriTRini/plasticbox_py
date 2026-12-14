@@ -268,6 +268,37 @@ class Robot:
         """
         self._impl.add_tracking_target_offset(d_pos)
 
+    def teleop(self,
+               throttle: float,
+               yaw: float,
+               pitch: float,
+               roll: float,
+               max_linear_speed: float = 0.25,
+               max_yaw_speed: float = 0.8,
+               heading_frame: bool = False,
+               attrj_kp: float = 150.0,
+               max_task_accel: float = 1.2,
+               max_rot_accel: float = 2.5,
+               cmd_timeout: float = 0.25) -> bool:
+        """
+        드론 Mode 2 스타일 4축(상하 Throttle, Yaw, Pitch, Roll) 실시간 TCP 직접 조종 모드.
+
+        Args:
+            throttle: 왼손 상하 [-1, +1] (+상승 +Z / -하강 -Z)
+            yaw: 왼손 좌우 [-1, +1] (+좌회전 +Rz / -우회전 -Rz)
+            pitch: 오른손 상하 [-1, +1] (+전진 +X / -후진 -X)
+            roll: 오른손 좌우 [-1, +1] (+우측 -Y / -좌측 +Y)
+            max_linear_speed: 최대 선속도 [m/s] (기본값: 0.25)
+            max_yaw_speed: 최대 Yaw 각속도 [rad/s] (기본값: 0.8)
+            heading_frame: False=Base 좌표계 기준, True=현재 TCP Yaw 헤딩 기준
+            cmd_timeout: 입력 미수신 시 자동 정지 타임아웃 [s] (기본값: 0.25)
+        """
+        return self._impl.teleop(
+            throttle, yaw, pitch, roll,
+            max_linear_speed, max_yaw_speed, heading_frame,
+            attrj_kp, max_task_accel, max_rot_accel, cmd_timeout
+        )
+
     def align_to_floor(self, yaw_deg: float = 0.0, kp: float = 100.0) -> bool:
         """현재 위치를 유지하며 TCP 방향을 바닥 수직(-Z) 방향으로 정렬합니다."""
         return self._impl.align_to_floor(yaw_deg, kp)
