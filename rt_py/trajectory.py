@@ -99,7 +99,7 @@ class TrajGenerator(_rtb.TrajGenerator):
             task_kd, max_task_accel, max_rot_accel, auto_vertical
         )
 
-    def teleop(self,
+    def manual(self,
                throttle: float,
                yaw: float,
                pitch: float,
@@ -114,18 +114,18 @@ class TrajGenerator(_rtb.TrajGenerator):
                rot_roll: float = 0.0,
                rot_pitch: float = 0.0) -> bool:
         """
-        드론 Mode 2 + 6축(위치 X/Y/Z + 자세 Roll/Pitch/Yaw) 실시간 TCP 직접 조종 (시뮬레이션).
+        6축(위치 X/Y/Z + 자세 Roll/Pitch/Yaw) 실시간 TCP 직접 조종(Manual, 시뮬레이션).
 
         Args:
-            throttle: 왼손 상하 [-1, +1] (+상승 Z / -하강 Z)
-            yaw: 왼손 좌우 [-1, +1] (+좌회전 Rz / -우회전 Rz)
-            pitch: 오른손 상하 [-1, +1] (+전진 X / -후진 X)
-            roll: 오른손 좌우 [-1, +1] (+우측 -Y / -좌측 +Y)
+            throttle: Z축 상하 [-1, +1] (+상승 Z / -하강 Z)
+            yaw: Z축 헤딩 회전 [-1, +1] (+좌회전 Rz / -우회전 Rz)
+            pitch: X축 전진/후진 [-1, +1] (+전진 X / -후진 X)
+            roll: Y축 좌/우 이동 [-1, +1] (+우측 -Y / -좌측 +Y)
             heading_frame: False=Base 좌표계 기준, True=현재 TCP Yaw 헤딩 기준
             rot_roll: TCP Roll(Rx) 회전 [-1, +1] (기본값: 0.0)
             rot_pitch: TCP Pitch(Ry) 회전 [-1, +1] (기본값: 0.0)
         """
-        return super().teleop(
+        return super().manual(
             throttle, yaw, pitch, roll,
             max_linear_speed, max_yaw_speed, heading_frame,
             attrj_kp, max_task_accel, max_rot_accel, cmd_timeout,
