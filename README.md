@@ -10,6 +10,9 @@
 ```text
 plasticbox_py/
 ├── README.md
+├── apt-requirements.txt                           # Ubuntu 시스템 필수 APT 패키지 목록
+├── requirements.txt                               # Python 필수 라이브러리 목록
+├── setup_env.sh                                   # 원클릭 APT + .venv + pip 설치 스크립트
 └── rt_py/
     ├── main.py                                    # 메인 실시간 트래킹 피킹 제어 프로그램
     ├── robot.py                                   # Robot 파이썬 래퍼
@@ -27,10 +30,41 @@ plasticbox_py/
 
 ---
 
+## 환경 설치 (Ubuntu 24.04 / Python 3.12)
+
+### 1. 원클릭 자동 설치 (추천)
+```bash
+# 시스템 APT 패키지(libpoco-dev 등) + .venv 생성 + Python 필수 라이브러리 설치 + rt_bind.so 검증
+./setup_env.sh --with-apt
+
+# 시스템 APT가 이미 설치된 경우 (.venv 및 Python 패키지만 설치)
+./setup_env.sh
+```
+
+### 2. 수동 설치
+```bash
+# 1) 시스템 APT 패키지 설치 (rt_bind.so 런타임용 libpoco-dev, libpcre3, python3-venv 등)
+sudo apt-get update
+grep -vE '^\s*(#|$)' apt-requirements.txt | xargs sudo apt-get install -y
+
+# 2) Python 가상환경 생성 및 패키지 설치
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+---
+
 ## 실행 방법
 
 ```bash
-python3 rt_py/main.py
+# 가상환경 활성화 후 실행
+source .venv/bin/activate
+python rt_py/main.py
+
+# 또는 직접 .venv 파이썬으로 실행
+.venv/bin/python rt_py/main.py
 ```
 
 - 실행 시 내부에서 작업 디렉터리를 `rt_py/`로 고정하므로 프로젝트 루트나 `rt_py/` 어디에서 실행해도 동일하게 동작합니다.
