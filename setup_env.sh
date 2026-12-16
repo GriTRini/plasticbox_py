@@ -4,10 +4,20 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="${SCRIPT_DIR}/.venv"
 REQ_FILE="${SCRIPT_DIR}/requirements.txt"
+APT_FILE="${SCRIPT_DIR}/apt-requirements.txt"
 
 echo "============================================================"
-echo "  plasticbox_py Python 가상환경(.venv) 및 필수 라이브러리 설치"
+echo "  plasticbox_py 시스템(APT) / Python 가상환경(.venv) 설치"
 echo "============================================================"
+
+if [ "${1:-}" = "--with-apt" ] || [ "${1:-}" = "--apt" ]; then
+    if [ -f "${APT_FILE}" ]; then
+        echo "▶ 시스템 APT 패키지 설치 중 (${APT_FILE})..."
+        mapfile -t APT_PKGS < <(grep -vE '^\s*(#|$)' "${APT_FILE}")
+        sudo apt-get update
+        sudo apt-get install -y "${APT_PKGS[@]}"
+    fi
+fi
 
 if [ -z "${PYTHON_BIN:-}" ]; then
     if [ -x "/usr/bin/python3" ]; then

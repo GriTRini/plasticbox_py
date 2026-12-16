@@ -1,0 +1,7 @@
+# plasticbox_py 시스템 필수 APT 패키지 (Ubuntu 24.04 / rt_bind.so 런타임)
+# 설치: grep -vE '^\s*(#|$)' apt-requirements.txt | xargs sudo apt-get install -y
+python3
+python3-venv
+python3-pip
+libpoco-dev
+libpcre3
