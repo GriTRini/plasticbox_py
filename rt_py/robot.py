@@ -212,9 +212,9 @@ class Robot:
         """Task Space(작업 공간)의 다중 데카르트 포즈를 완벽한 직선으로 연속 이동하는 제어 명령."""
         return self._impl.playl(waypoints, peak_vels, peak_accs, p_gain)
 
-    def attrl(self, goal_tmat: npt.NDArray, kp: float = 50.0, attrj_kp: float = 150.0, target_speed: float = 0.20) -> bool:
+    def attrl(self, goal_tmat: npt.NDArray, kp: float = 50.0, attrj_kp: float = 150.0, target_speed: float = 0.20, auto_vertical: bool = True) -> bool:
         """작업 공간 어트랙터 기반 데카르트 이동 명령"""
-        return self._impl.attrl(goal_tmat, kp, attrj_kp, target_speed)
+        return self._impl.attrl(goal_tmat, kp, attrj_kp, target_speed, auto_vertical)
 
     # 🌟 [신규 추가] 실시간 타겟 추종 TRACKL 및 블라인드 모드 제어 API
     def trackl(self, 
